@@ -34,6 +34,9 @@ TURN_SIGNAL_COLOR = 0xFFFFFF;
 TURN_SIGNAL_WIDTH   = 1;
 TURN_SIGNAL_LENGTH  = 5;
 
+HIGHLIGHT_COLOR = 0xffc107;
+TRAIL_LEN = 60;
+
 var simulation, roadnet, steps;
 var nodes = {};
 var edges = {};
@@ -61,6 +64,7 @@ var trafficLightsG = {};
 var app, viewport, renderer, simulatorContainer, carContainer, trafficLightContainer;
 var turnSignalContainer;
 var carPool;
+var trailContainer;
 
 var cnt = 0;
 var frameElapsed = 0;
@@ -71,6 +75,7 @@ var nodeProgressPercentage = document.getElementById("progress-percentage");
 var nodeTotalStep = document.getElementById("total-step-num");
 var nodeCurrentStep = document.getElementById("current-step-num");
 var nodeSelectedEntity = document.getElementById("selected-entity");
+var nodeSpeed = document.getElementById("speed");
 
 var SPEED = 3, SCALE_SPEED = 1.01;
 var LEFT = 37, UP = 38, RIGHT = 39, DOWN = 40;
@@ -87,6 +92,22 @@ let pauseButton = document.getElementById("pause");
 let nodeCanvas = document.getElementById("simulator-canvas");
 let replayControlDom = document.getElementById("replay-control");
 let replaySpeedDom = document.getElementById("replay-speed");
+let stepBackBtn = document.getElementById("step-back");
+let stepFwdBtn = document.getElementById("step-fwd");
+let loopToggle = document.getElementById("loop-toggle");
+let resetViewBtn = document.getElementById("reset-view-btn");
+let fullscreenBtn = document.getElementById("fullscreen-btn");
+let vehicleSearch = document.getElementById("vehicle-search");
+let searchBtn = document.getElementById("search-btn");
+let trailToggle = document.getElementById("trail-toggle");
+let themeToggle = document.getElementById("theme-toggle");
+let dropZone = document.getElementById("drop-zone");
+
+let vehicleDetailsPanel = document.getElementById("vehicle-details");
+let detId = document.getElementById("det-id");
+let detPos = document.getElementById("det-pos");
+let detSpeed = document.getElementById("det-speed");
+let detLane = document.getElementById("det-lane");
 
 let loading = false;
 let infoDOM = document.getElementById("info");
@@ -112,7 +133,7 @@ let chartData = [];
 function handleChooseFile(v, label_dom) {
     return function(evt) {
         let file = evt.target.files[0];
-        label_dom.innerText = file.name;
+        if (file) label_dom.innerText = file.name;
     }
 }
 
@@ -122,7 +143,7 @@ function uploadFile(v, file, callback) {
         infoAppend("Loading " + file.name);
     };
     reader.onerror = function() {
-        infoAppend("Loading " + file.name + "failed");
+        infoAppend("Loading " + file.name + " failed");
     }
     reader.onload = function (e) {
         infoAppend(file.name + " loaded");
@@ -141,10 +162,46 @@ let debugMode = false;
 let chartLog;
 let showChart = false;
 let chartConainterDOM = document.getElementById("chart-container");
+
+// New feature state
+let loopEnabled = false;
+let trailEnabled = false;
+let selectedVehicleId = null;
+let searchTerm = "";
+let prevPositions = new Map();   // vehicle id -> {x, y}
+let trailPoints = [];            // Point[] for selected vehicle trail
+
+function setTheme(dark) {
+    if (dark) document.body.classList.add("dark");
+    else document.body.classList.remove("dark");
+    localStorage.setItem("cityflow-dark", dark ? "1" : "0");
+}
+
+function initTheme() {
+    let saved = localStorage.getItem("cityflow-dark");
+    let dark = saved ? saved === "1" : window.matchMedia &&
+        window.matchMedia("(prefers-color-scheme: dark)").matches;
+    themeToggle.innerHTML = dark ? '<i class="fas fa-sun h5"></i>' : '<i class="fas fa-moon h5"></i>';
+    setTheme(dark);
+}
+
+themeToggle.addEventListener("click", function () {
+    let dark = !document.body.classList.contains("dark");
+    themeToggle.innerHTML = dark ? '<i class="fas fa-sun h5"></i>' : '<i class="fas fa-moon h5"></i>';
+    setTheme(dark);
+});
+
 function start() {
     if (loading) return;
     loading = true;
     infoReset();
+    prevPositions.clear();
+    selectedVehicleId = null;
+    searchTerm = "";
+    vehicleSearch.value = "";
+    trailPoints = [];
+    if (trailContainer) trailContainer.clear();
+    vehicleDetailsPanel.classList.add("d-none");
     uploadFile(roadnetData, RoadnetFileDom.files[0], function(){
     uploadFile(replayData, ReplayFileDom.files[0], function(){
         let after_update = function() {
@@ -178,7 +235,7 @@ function start() {
                 }
                 chartLog = [];
                 for (let i = 0 ; i < totalStep ; ++i) {
-                    step_data = chart_lines[i + 1].split(/[ \t]+/);
+                    let step_data = chart_lines[i + 1].split(/[ \t]+/);
                     chartLog.push([]);
                     for (let j = 0; j < step_data.length; ++j) {
                         chartLog[i].push(parseFloat(step_data[j]));
@@ -192,6 +249,8 @@ function start() {
             controls.paused = false;
             cnt = 0;
             debugMode = document.getElementById("debug-mode").checked;
+            loopEnabled = loopToggle.checked;
+            trailEnabled = trailToggle.checked;
             setTimeout(function () {
                 try {
                     drawRoadnet();
@@ -255,6 +314,91 @@ replayControlDom.addEventListener('change', function(e){
     updateReplaySpeed(replayControlDom.value / 100);
 });
 
+stepBackBtn.addEventListener("click", function() {
+    if (!ready) return;
+    stepBackward();
+});
+
+stepFwdBtn.addEventListener("click", function() {
+    if (!ready) return;
+    stepForward();
+});
+
+loopToggle.addEventListener("change", function() {
+    loopEnabled = loopToggle.checked;
+});
+
+resetViewBtn.addEventListener("click", function() {
+    if (!ready || !simulatorContainer) return;
+    viewport.reset();
+    let bounds = simulatorContainer.getBounds();
+    simulatorContainer.pivot.set(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+    simulatorContainer.position.set(renderer.width / 2, renderer.height / 2);
+});
+
+fullscreenBtn.addEventListener("click", function() {
+    let canvas = nodeCanvas;
+    if (!document.fullscreenElement) {
+        canvas.requestFullscreen().catch(() => {});
+        fullscreenBtn.innerHTML = '<i class="fas fa-compress-arrows-alt"></i> Exit Fullscreen';
+    } else {
+        document.exitFullscreen();
+        fullscreenBtn.innerHTML = '<i class="fas fa-compress-arrows-alt"></i> Fullscreen';
+    }
+});
+
+document.addEventListener("fullscreenchange", function() {
+    if (document.fullscreenElement) {
+        fullscreenBtn.innerHTML = '<i class="fas fa-compress-arrows-alt"></i> Exit Fullscreen';
+    } else {
+        fullscreenBtn.innerHTML = '<i class="fas fa-compress-arrows-alt"></i> Fullscreen';
+    }
+});
+
+searchBtn.addEventListener("click", function() {
+    if (!ready) return;
+    searchTerm = vehicleSearch.value.trim();
+    if (searchTerm) {
+        selectedVehicleId = searchTerm;
+        infoAppend("Searching for vehicle: " + searchTerm);
+    } else {
+        selectedVehicleId = null;
+        vehicleDetailsPanel.classList.add("d-none");
+    }
+});
+
+trailToggle.addEventListener("change", function() {
+    trailEnabled = trailToggle.checked;
+    if (!trailEnabled && trailContainer) {
+        trailContainer.clear();
+    }
+});
+
+function stepForward() {
+    cnt = (cnt + 1) % totalStep;
+    drawStep(cnt);
+}
+
+function stepBackward() {
+    cnt = (cnt - 1) % totalStep;
+    cnt = (cnt + totalStep) % totalStep;
+    drawStep(cnt);
+}
+
+function selectVehicle(id) {
+    selectedVehicleId = id;
+    nodeSelectedEntity.innerText = id;
+    vehicleSearch.value = id;
+    searchTerm = id;
+    vehicleDetailsPanel.classList.remove("d-none");
+}
+
+function clearSelection() {
+    selectedVehicleId = null;
+    nodeSelectedEntity.innerText = "—";
+    vehicleDetailsPanel.classList.add("d-none");
+}
+
 document.addEventListener('keydown', function(e) {
     if (e.keyCode == P) {
         controls.paused = !controls.paused;
@@ -263,12 +407,13 @@ document.addEventListener('keydown', function(e) {
     } else if (e.keyCode == TWO ) {
         updateReplaySpeed(Math.min(controls.replaySpeed * 1.5, controls.replaySpeedMax));
     } else if (e.keyCode == LEFT_BRACKET) {
-        cnt = (cnt - 1) % totalStep;
-        cnt = (cnt + totalStep) % totalStep;
-        drawStep(cnt);
+        if (!ready) return;
+        stepBackward();
     } else if (e.keyCode == RIGHT_BRACKET) {
-        cnt = (cnt + 1) % totalStep;
-        drawStep(cnt);
+        if (!ready) return;
+        stepForward();
+    } else if (e.keyCode == SPACE) {
+        controls.paused = !controls.paused;
     } else {
         keyDown.add(e.keyCode)
     }
@@ -301,6 +446,12 @@ function initCanvas() {
 
     renderer.resize(nodeCanvas.offsetWidth, nodeCanvas.offsetHeight);
     app.ticker.add(run);
+
+    window.addEventListener("resize", function() {
+    if (!app) return;
+    renderer.resize(nodeCanvas.offsetWidth, nodeCanvas.offsetHeight);
+    if (viewport && typeof viewport.resize === "function") viewport.resize(window.innerWidth, window.innerHeight);
+});
 }
 
 function showCanvas() {
@@ -425,8 +576,10 @@ function drawRoadnet() {
 
 
     turnSignalContainer = new ParticleContainer(NUM_CAR_POOL, {rotation: true, tint: true});
+    trailContainer = new Graphics();
     simulatorContainer.addChild(carContainer);
     simulatorContainer.addChild(turnSignalContainer);
+    simulatorContainer.addChild(trailContainer);
     for (let i = 0, len = NUM_CAR_POOL;i < len;++i) {
         //var car = Sprite.fromImage("images/car.png")
         let car = new Sprite(carTexture);
@@ -435,13 +588,19 @@ function drawRoadnet() {
 
         if (debugMode) {
             car.interactive = true;
+            car.buttonMode = true;
             car.on('mouseover', function () {
                 selectedDOM.innerText = car.name;
                 car.alpha = 0.8;
             });
             car.on('mouseout', function () {
-                // selectedDOM.innerText = "";
                 car.alpha = 1;
+                if (selectedVehicleId !== car.name) {
+                    selectedDOM.innerText = "—";
+                }
+            });
+            car.on('click', function () {
+                selectVehicle(car.name);
             });
         }
         signal.anchor.set(1, 0.5);
@@ -459,8 +618,6 @@ function appendText(id, text) {
     document.getElementById("info").appendChild(document.createElement("br"));
 }
 
-var statsFile = "";
-var withRange = false;
 var nodeStats, nodeRange;
 
 initCanvas();
@@ -611,9 +768,6 @@ function drawEdge(edge, graphics) {
         }
 
         offset += edge.laneWidths[edge.nLane-1];
-
-        // graphics.lineStyle(LANE_BORDER_WIDTH, LANE_BORDER_COLOR);
-        // graphics.drawLine(pointA.moveAlong(pointAOffset, offset), pointB.moveAlong(pointBOffset, offset));
     }
 
     if (debugMode) {
@@ -646,7 +800,14 @@ function run(delta) {
             if (frameElapsed >= 1 / controls.replaySpeed ** 2) {
                 cnt += 1;
                 frameElapsed = 0;
-                if (cnt == totalStep) cnt = 0;
+                if (cnt == totalStep) {
+                    if (loopEnabled) {
+                        cnt = 0;
+                    } else {
+                        controls.paused = true;
+                        cnt = 0;
+                    }
+                }
             }
         }
     }
@@ -672,6 +833,43 @@ function stringHash(str) {
         p_pow = (p_pow * p) % m;
     }
     return hash;
+}
+
+function drawTrail() {
+    if (!trailEnabled || !selectedVehicleId) {
+        trailContainer.clear();
+        return;
+    }
+    // find selected vehicle's current position in this step's logs
+    if (cnt < 0 || cnt >= logs.length) return;
+    let [carLogs] = logs[cnt].split(';');
+    carLogs = carLogs.split(',');
+    let found = null;
+    for (let i = 0, len = carLogs.length - 1; i < len; ++i) {
+        let carLog = carLogs[i].split(' ');
+        if (carLog[3] === selectedVehicleId) {
+            found = [parseFloat(carLog[0]), parseFloat(carLog[1])];
+            break;
+        }
+    }
+    if (!found) {
+        trailContainer.clear();
+        return;
+    }
+    let pos = transCoord(found);
+    let pt = new Point(pos[0], pos[1]);
+    trailPoints.push(pt);
+    if (trailPoints.length > TRAIL_LEN) trailPoints.shift();
+
+    trailContainer.clear();
+    if (trailPoints.length < 2) return;
+    trailContainer.lineStyle(0);
+    for (let i = 0; i < trailPoints.length - 1; ++i) {
+        let alpha = (i + 1) / trailPoints.length;
+        trailContainer.lineStyle(2, HIGHLIGHT_COLOR, alpha);
+        trailContainer.moveTo(trailPoints[i].x, trailPoints[i].y);
+        trailContainer.lineTo(trailPoints[i + 1].x, trailPoints[i + 1].y);
+    }
 }
 
 function drawStep(step) {
@@ -706,36 +904,84 @@ function drawStep(step) {
     carContainer.removeChildren();
     turnSignalContainer.removeChildren();
     let carLog, position, length, width;
+    let totalSpeed = 0;
+    let movingCars = 0;
+    let foundSelected = false;
+
     for (let i = 0, len = carLogs.length - 1;i < len;++i) {
         carLog = carLogs[i].split(' ');
         position = transCoord([parseFloat(carLog[0]), parseFloat(carLog[1])]);
         length = parseFloat(carLog[5]);
         width = parseFloat(carLog[6]);
+        let vid = carLog[3];
+        let laneChange = parseInt(carLog[4]) + 1;
+
+        // per-vehicle speed (units per step)
+        let prev = prevPositions.get(vid);
+        let speed = 0;
+        if (prev) {
+            let dx = position[0] - prev.x;
+            let dy = position[1] - prev.y;
+            speed = Math.sqrt(dx * dx + dy * dy);
+        }
+        prevPositions.set(vid, {x: position[0], y: position[1]});
+        if (speed > 0.01) {
+            totalSpeed += speed;
+            movingCars += 1;
+        }
+
+        let isSelected = (selectedVehicleId === vid);
+        let isSearchMatch = (searchTerm && vid.indexOf(searchTerm) !== -1);
+
         carPool[i][0].position.set(position[0], position[1]);
         carPool[i][0].rotation = 2*Math.PI - parseFloat(carLog[2]);
-        carPool[i][0].name = carLog[3];
-        let carColorId = stringHash(carLog[3]) % CAR_COLORS_NUM;
+        carPool[i][0].name = vid;
+        let carColorId = stringHash(vid) % CAR_COLORS_NUM;
         carPool[i][0].tint = CAR_COLORS[carColorId];
         carPool[i][0].width = length;
         carPool[i][0].height = width;
+        if (isSelected || isSearchMatch) {
+            carPool[i][0].tint = HIGHLIGHT_COLOR;
+            carPool[i][0].alpha = 1;
+        }
         carContainer.addChild(carPool[i][0]);
 
-        let laneChange = parseInt(carLog[4]) + 1;
         carPool[i][1].position.set(position[0], position[1]);
         carPool[i][1].rotation = carPool[i][0].rotation;
         carPool[i][1].texture = turnSignalTextures[laneChange];
         carPool[i][1].width = length;
         carPool[i][1].height = width;
         turnSignalContainer.addChild(carPool[i][1]);
+
+        if (isSelected) {
+            foundSelected = true;
+            detId.innerText = vid;
+            detPos.innerText = position[0].toFixed(1) + ", " + position[1].toFixed(1);
+            detSpeed.innerText = speed.toFixed(2) + " units/step";
+            detLane.innerText = laneChange;
+            if (!vehicleDetailsPanel.classList.contains("d-none")) {
+                // keep visible
+            }
+        }
     }
+
+    // average speed across vehicles
+    let avgSpeed = movingCars > 0 ? (totalSpeed / movingCars) : 0;
+    nodeSpeed.innerText = avgSpeed.toFixed(2);
+
+    if (foundSelected) {
+        nodeSelectedEntity.innerText = selectedVehicleId;
+        vehicleDetailsPanel.classList.remove("d-none");
+    } else if (selectedVehicleId && !searchTerm) {
+        nodeSelectedEntity.innerText = selectedVehicleId + " (not in step)";
+    }
+
     nodeCarNum.innerText = carLogs.length-1;
     nodeTotalStep.innerText = totalStep;
     nodeCurrentStep.innerText = cnt+1;
     nodeProgressPercentage.innerText = (cnt / totalStep * 100).toFixed(2) + "%";
-    if (statsFile != "") {
-        if (withRange) nodeRange.value = stats[step][1];
-        nodeStats.innerText = stats[step][0].toFixed(2);
-    }
+
+    drawTrail();
 }
 
 /*
@@ -779,3 +1025,115 @@ let chart = {
     },
     ptr: 0
 };
+
+/**
+ * Drag & drop file loading
+ */
+function handleDroppedFiles(files) {
+    if (loading) return;
+    let roadnetFile = null, replayFile = null, chartFile = null;
+    for (let i = 0; i < files.length; ++i) {
+        let name = files[i].name.toLowerCase();
+        if (name.endsWith(".json")) roadnetFile = files[i];
+        else if (name.endsWith(".txt")) replayFile = files[i];
+        else if (name.endsWith(".csv") || name.endsWith(".log")) chartFile = files[i];
+    }
+    if (!roadnetFile || !replayFile) {
+        infoAppend("Drag & drop requires both a roadnet (.json) and replay (.txt) file");
+        return;
+    }
+    infoReset();
+    loading = true;
+    uploadFile(roadnetData, roadnetFile, function(){
+    uploadFile(replayData, replayFile, function(){
+        let after_update = function() {
+            infoAppend("drawing roadnet");
+            ready = false;
+            document.getElementById("guide").classList.add("d-none");
+            hideCanvas();
+            try {
+                simulation = JSON.parse(roadnetData[0]);
+            } catch (e) {
+                infoAppend("Parsing roadnet file failed");
+                loading = false;
+                return;
+            }
+            try {
+                logs = replayData[0].split('\n');
+                logs.pop();
+            } catch (e) {
+                infoAppend("Reading replay file failed");
+                loading = false;
+                return;
+            }
+            totalStep = logs.length;
+            showChart = !!chartFile;
+            if (showChart && chartFile) {
+                chartConainterDOM.classList.remove("d-none");
+                uploadFile(chartData, chartFile, function(){
+                    let chart_lines = chartData[0].split('\n');
+                    chartLog = [];
+                    for (let i = 0 ; i < totalStep ; ++i) {
+                        let step_data = chart_lines[i + 1].split(/[ \t]+/);
+                        chartLog.push([]);
+                        for (let j = 0; j < step_data.length; ++j) {
+                            chartLog[i].push(parseFloat(step_data[j]));
+                        }
+                    }
+                    chart.init(chart_lines[0], chartLog[0].length, totalStep);
+                    finishLoad();
+                });
+            } else {
+                chartConainterDOM.classList.add("d-none");
+                finishLoad();
+            }
+        };
+        after_update();
+    });});
+}
+
+function finishLoad() {
+    controls.paused = false;
+    cnt = 0;
+    debugMode = document.getElementById("debug-mode").checked;
+    loopEnabled = loopToggle.checked;
+    trailEnabled = trailToggle.checked;
+    prevPositions.clear();
+    selectedVehicleId = null;
+    searchTerm = "";
+    vehicleSearch.value = "";
+    trailPoints = [];
+    if (trailContainer) trailContainer.clear();
+    vehicleDetailsPanel.classList.add("d-none");
+    setTimeout(function () {
+        try {
+            drawRoadnet();
+        } catch (e) {
+            infoAppend("Drawing roadnet failed");
+            console.error(e.message);
+            loading = false;
+            return;
+        }
+        ready = true;
+        loading = false;
+        infoAppend("Start replaying");
+    }, 200);
+}
+
+['dragenter', 'dragover'].forEach(evt => {
+    nodeCanvas.addEventListener(evt, function(e) {
+        e.preventDefault();
+        e.stopPropagation();
+        dropZone.classList.add("drag-over");
+    }, false);
+});
+['dragleave', 'drop'].forEach(evt => {
+    nodeCanvas.addEventListener(evt, function(e) {
+        e.preventDefault();
+        e.stopPropagation();
+        dropZone.classList.remove("drag-over");
+    }, false);
+});
+nodeCanvas.addEventListener('drop', function(e) {
+    handleDroppedFiles(e.dataTransfer.files);
+}, false);
