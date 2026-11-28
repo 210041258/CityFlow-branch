@@ -1,0 +1,31 @@
+
+python -m cityflow_features.inspect.multi_attack_training --rows-per-attack 200 --scale large --agent-ratio 0.25 --max-steps 120 --reuse
+
+
+[train] jamming  (C:\Users\albre\Downloads\CityFlow-branch-master\cityflow_features\inspect\attack_datasets\attack_jamming.csv)  scale=large  N=576  agent_ratio=0.25  algo=optimized
+
+[train] wormhole  (C:\Users\albre\Downloads\CityFlow-branch-master\cityflow_features\inspect\attack_datasets\attack_wormhole.csv)  scale=large  N=576  agent_ratio=0.25  algo=optimized
+
+[train] tamper  (C:\Users\albre\Downloads\CityFlow-branch-master\cityflow_features\inspect\attack_datasets\attack_tamper.csv)  scale=large  N=576  agent_ratio=0.25  algo=optimized
+
+[train] replay_burst  (C:\Users\albre\Downloads\CityFlow-branch-master\cityflow_features\inspect\attack_datasets\attack_replay_burst.csv)  scale=large  N=576  agent_ratio=0.25  algo=optimized
+
+[train] dos  (C:\Users\albre\Downloads\CityFlow-branch-master\cityflow_features\inspect\attack_datasets\attack_dos.csv)  scale=large  N=576  agent_ratio=0.25  algo=optimized
+Results written to C:\Users\albre\Downloads\CityFlow-branch-master\cityflow_features\inspect\results_multi_attack.csv
+
+========================================================================================================
+  MULTI-ATTACK V2X/V2V TRAINING - REAL-WORLD FORMULA + CONTROL SUMMARY
+========================================================================================================
+attack        scale    N a_rat     f  expo reduce resid thr_sw   V2X   V2V   reward
+--------------------------------------------------------------------------------------------------------
+jamming       large  576  0.25 0.335 0.251  0.250 0.750  24768   120   360  -40.340
+wormhole      large  576  0.25 0.147 0.110  0.250 0.750      0   120   360  -48.591
+tamper        large  576  0.25 0.214 0.161  0.250 0.750      0   120   360  -48.574
+replay_burst  large  576  0.25 0.043 0.032  0.250 0.750      0   120   360  -48.617
+dos           large  576  0.25 0.252 0.189  0.250 0.750  21888   120   360  -39.910
+--------------------------------------------------------------------------------------------------------
+OVERALL scale=large  N=576  agent_ratio=0.25 (agent_int=144)  algorithm=optimized
+         attack_f=0.198  exposure=0.149  reduction=0.250  residual=0.750
+         X=0.144  g/C=0.508  gap=35.47m  Webster=8.79s  BPR=1.000
+         V2X=600  V2V=1800  thr_switches=46656  reward_avg=-45.206  DQNret=1059.46  multi_sim_children=2
+========================================================================================================
