@@ -1,0 +1,17 @@
+{
+  "File": "test_attack_03.csv",
+  "Valid": "426 (42.6%)",
+  "Dropped": "574 (57.4%)",
+  "Attacks": 871,
+  "IDS alerts": 832,
+  "Nonce replays": 61,
+  "Seq gaps": 62,
+  "Sig failures": 267,
+  "Backoffs": 996,
+  "Cascade windows": "65 (648 steps in cascade)",
+  "Total switches": 7370,
+  "Final queue": 413.42,
+  "Avg reward": -4.27,
+  "Total spilled": 0.0,
+  "Config hash": "1a0690ace17cdde3"
+}
