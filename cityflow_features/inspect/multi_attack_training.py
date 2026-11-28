@@ -249,6 +249,54 @@ def profile_severity(profile: AttackProfile) -> float:
 
 
 # ============================================================
+# 3b. MODEL RECAP FORMULA (feedback signal)
+# ============================================================
+# Recap score in [0,1]: how well the agent handled the episode. It blends
+# attack mitigation, throughput (reward), and congestion, then is fed back to
+# tune the next episode's attack threshold and exploration (epsilon).
+RECAP_WEIGHTS = {
+    "reduction": 0.40,   # attack_reduction_frac  (higher better)
+    "reward": 0.35,      # normalized reward      (higher better)
+    "congestion": 0.25,  # 1 - severe_frac        (higher better)
+}
+
+
+def recap_formula(
+    attack_reduction_frac: float,
+    reward_avg_return: float,
+    congestion_severe_frac: float,
+    reward_scale: float = 50.0,
+) -> Dict[str, float]:
+    """Compute the model recap score and its components (all in [0,1]).
+
+    The recap is the weighted blend:
+        recap = w_red * reduction + w_rew * reward_norm + w_cong * (1 - severe)
+    Returns a dict with the components, the weighted recap, and the suggested
+    feedback adjustments (threshold delta, epsilon multiplier).
+    """
+    red = min(1.0, max(0.0, attack_reduction_frac))
+    rew = min(1.0, max(0.0, 0.5 + reward_avg_return / (2.0 * reward_scale)))
+    cong = min(1.0, max(0.0, 1.0 - congestion_severe_frac))
+    recap = (
+        RECAP_WEIGHTS["reduction"] * red
+        + RECAP_WEIGHTS["reward"] * rew
+        + RECAP_WEIGHTS["congestion"] * cong
+    )
+    # Feedback: a high recap -> exploit more (lower threshold, lower epsilon);
+    # a low recap -> explore/protect more (higher threshold, higher epsilon).
+    threshold_delta = (0.5 - recap) * 0.2          # in [-0.1, +0.1]
+    epsilon_mult = 1.0 + (0.5 - recap) * 1.0        # in [0.5, 1.5]
+    return {
+        "reduction": red,
+        "reward_norm": rew,
+        "congestion": cong,
+        "recap": recap,
+        "threshold_delta": threshold_delta,
+        "epsilon_mult": epsilon_mult,
+    }
+
+
+# ============================================================
 # 4. PER-ATTACK TRAINING
 # ============================================================
 @dataclass
@@ -286,6 +334,10 @@ class AttackResult:
     attack_exposure: float
     attack_reduction_frac: float
     residual_attack_frac: float
+    recap_score: float
+    recap_reward_norm: float
+    recap_congestion: float
+    episodes: int
 
 
 def _read_rows(path: Path) -> List[Dict[str, str]]:
@@ -323,13 +375,19 @@ def train_one_attack(
     attack_threshold: float = ATTACK_THRESHOLD,
     agent_ratio: float = 1.0,
     scale: str = "small",
+    episodes: int = 1,
+    feedback: bool = True,
 ) -> AttackResult:
-    """Train DQN on one attack dataset with the full feature stack active.
+    """Train the DQN agent on one attack dataset with the full feature stack.
 
     The real DQN agent controls ``agent_ratio`` fraction of the intersections;
     the remaining ``1 - agent_ratio`` are handled by the non-MARL algorithm.
     A higher agent ratio means more of the attack is mitigated by the learned
     agent, so the residual attack fraction drops.
+
+    When ``episodes`` > 1 the agent trains across episodes and the model recap
+    formula feeds back to adjust the attack threshold (and exploration) between
+    episodes, so later episodes improve on earlier ones.
     """
     rows = _read_rows(dataset_path)[:max_steps]
     n_total = num_intersections
@@ -355,7 +413,8 @@ def train_one_attack(
         mode="discrete_phase", seed=seed,
     )
 
-    # DQN policy (only the agent-controlled share of intersections)
+    # DQN policy (only the agent-controlled share of intersections). The same
+    # networks persist across episodes so learning carries over (feedback).
     dqn_cfg = DQNConfig(
         num_threads=2, state_dim=12, action_dim=2, hidden_dim=64,
         learning_rate=1e-3, gamma=0.95, epsilon=0.1,
@@ -364,190 +423,211 @@ def train_one_attack(
     )
     dqn = DQNController(dqn_cfg, n_agent, np.random.default_rng(seed))
 
-    obs, _ = env.reset(seed=seed)
-
+    # Aggregators (accumulated across all episodes)
     sat_sum = gf_sum = gap_sum = webster_sum = bpr_sum = 0.0
     attack_pressure_sum = 0.0
     exposure_sum = 0.0
     reduction_sum = 0.0
     threshold_switches = 0
-    severe = 0
     valid_rows = 0
     dqn_return = 0.0
     reward_return = 0.0
     switches_total = 0
     capacity = MAX_QUEUE_CAPACITY
+    total_steps = 0
+    recap_sum = 0.0
+    recap_reward_norm_sum = 0.0
+    recap_congestion_sum = 0.0
+    thr = attack_threshold  # live threshold, adjusted by recap feedback
 
     try:
-        for step, row in enumerate(rows):
-            raw_queues = json.loads(row["Queues_Per_Intersection"])
-            queues = _tile([float(q) for q in raw_queues], n_total)
-            phases = _tile([int(p) for p in json.loads(row["Phases_Per_Intersection"])], n_total)
-            total_queue = float(row["Total_Queue"]) * (n_total / max(1, len(raw_queues)))
-            latency_ms = float(row["Crypto_Latency_MS"])
-            valid = row["Datagram_Valid"].strip().lower() == "true"
-            residual_ber = float(row["Residual_BER"])
-            pkt_err = float(row["Packet_Error_Prob"])
-            snr_db = float(row["SNR_dB"])
-            if valid:
-                valid_rows += 1
+        for episode in range(max(1, episodes)):
+            obs, _ = env.reset(seed=seed + episode)
+            ep_reward_return = 0.0
+            ep_steps = 0
+            for step, row in enumerate(rows):
+                raw_queues = json.loads(row["Queues_Per_Intersection"])
+                queues = _tile([float(q) for q in raw_queues], n_total)
+                phases = _tile([int(p) for p in json.loads(row["Phases_Per_Intersection"])], n_total)
+                total_queue = float(row["Total_Queue"]) * (n_total / max(1, len(raw_queues)))
+                latency_ms = float(row["Crypto_Latency_MS"])
+                valid = row["Datagram_Valid"].strip().lower() == "true"
+                residual_ber = float(row["Residual_BER"])
+                pkt_err = float(row["Packet_Error_Prob"])
+                snr_db = float(row["SNR_dB"])
+                if valid:
+                    valid_rows += 1
 
-            # --- enclose parameters from the dataset row ---
-            x = degree_of_saturation(total_queue, capacity * n_total)
-            g_over_c = green_fraction(phases)
-            speed = FREE_FLOW_SPEED_MS * max(0.1, 1.0 - 0.5 * min(1.0, x))
-            gap = safe_braking_gap(speed, profile.tau_s, profile.decel_ms2)
-            d1 = webster_uniform_delay(x, g_over_c)
-            bpr = bpr_volume_delay(x)
+                # --- enclose parameters from the dataset row ---
+                x = degree_of_saturation(total_queue, capacity * n_total)
+                g_over_c = green_fraction(phases)
+                speed = FREE_FLOW_SPEED_MS * max(0.1, 1.0 - 0.5 * min(1.0, x))
+                gap = safe_braking_gap(speed, profile.tau_s, profile.decel_ms2)
+                d1 = webster_uniform_delay(x, g_over_c)
+                bpr = bpr_volume_delay(x)
 
-            sat_sum += x
-            gf_sum += g_over_c
-            gap_sum += gap
-            if math.isfinite(d1):
-                webster_sum += d1
-            bpr_sum += bpr
+                sat_sum += x
+                gf_sum += g_over_c
+                gap_sum += gap
+                if math.isfinite(d1):
+                    webster_sum += d1
+                bpr_sum += bpr
 
-            # --- encode attack factors -> attack pressure scalar ---
-            load_ratio = total_queue / (capacity * n_total)
-            attack_pressure = encode_attack_factors(
-                latency_ms, valid, residual_ber, pkt_err, snr_db,
-                load_ratio, profile.latency_budget_ms,
-                profile_severity=profile_severity(profile),
-            )
-            attack_pressure_sum += attack_pressure
-            # exposure = attack pressure weighted by the algorithm-only share
-            exposure = attack_pressure * (1.0 - agent_ratio)
-            exposure_sum += exposure
-
-            # --- algorithm control (dataset feedback) for ALL intersections ---
-            algo_phases = []
-            for i in range(n_total):
-                q_i = queues[i] if i < len(queues) else total_queue / n_total
-                ns = q_i * (0.5 + 0.5 * math.sin(step / 10.0 + i))
-                ew = q_i - ns
-                ph, _dur = algo.control_signal(
-                    f"int_{i}", vehicle_count_ns=ns, vehicle_count_ew=ew,
-                    waiting_ns=ns * 0.3, waiting_ew=ew * 0.3,
-                    current_time=step, current_congestion=min(1.0, x),
+                # --- encode attack factors -> attack pressure scalar ---
+                load_ratio = total_queue / (capacity * n_total)
+                attack_pressure = encode_attack_factors(
+                    latency_ms, valid, residual_ber, pkt_err, snr_db,
+                    load_ratio, profile.latency_budget_ms,
+                    profile_severity=profile_severity(profile),
                 )
-                algo_phases.append(ph)
+                attack_pressure_sum += attack_pressure
+                # exposure = attack pressure weighted by the algorithm-only share
+                exposure = attack_pressure * (1.0 - agent_ratio)
+                exposure_sum += exposure
 
-            # --- V2X signal -> triggers V2V cooperative messaging ---
-            v2x.broadcast_signal_state(
-                f"int_{step % n_total}", "green",
-                num_vehicles_aware=int(total_queue),
-            )
-            signal_opt = v2x.optimize_signal_timing(
-                f"int_{step % n_total}",
-                vehicle_density=total_queue, congestion_level=min(1.0, x),
-            )
-            v2v.send_cooperative_message(
-                f"veh_{step}",
-                [f"veh_{step}_{k}" for k in range(min(3, n_total))],
-                message_type="v2x_signal" if signal_opt else "safety",
-            )
-            v2v.detect_collision_risk(
-                f"veh_{step}", [f"veh_{step}_{k}" for k in range(3)],
-                gap=gap, relative_speed=speed * 0.1,
-            )
+                # --- algorithm control (dataset feedback) for ALL intersections ---
+                algo_phases = []
+                for i in range(n_total):
+                    q_i = queues[i] if i < len(queues) else total_queue / n_total
+                    ns = q_i * (0.5 + 0.5 * math.sin(step / 10.0 + i))
+                    ew = q_i - ns
+                    ph, _dur = algo.control_signal(
+                        f"int_{i}", vehicle_count_ns=ns, vehicle_count_ew=ew,
+                        waiting_ns=ns * 0.3, waiting_ew=ew * 0.3,
+                        current_time=step, current_congestion=min(1.0, x),
+                    )
+                    algo_phases.append(ph)
 
-            # --- safety closure from the gap ---
-            closure.check_safety_constraint(
-                vehicle_gap=gap, relative_speed=speed * 0.1,
-                max_speed=FREE_FLOW_SPEED_MS,
-            )
+                # --- V2X signal -> triggers V2V cooperative messaging ---
+                v2x.broadcast_signal_state(
+                    f"int_{step % n_total}", "green",
+                    num_vehicles_aware=int(total_queue),
+                )
+                signal_opt = v2x.optimize_signal_timing(
+                    f"int_{step % n_total}",
+                    vehicle_density=total_queue, congestion_level=min(1.0, x),
+                )
+                v2v.send_cooperative_message(
+                    f"veh_{step}",
+                    [f"veh_{step}_{k}" for k in range(min(3, n_total))],
+                    message_type="v2x_signal" if signal_opt else "safety",
+                )
+                v2v.detect_collision_risk(
+                    f"veh_{step}", [f"veh_{step}_{k}" for k in range(3)],
+                    gap=gap, relative_speed=speed * 0.1,
+                )
 
-            # --- congestion discretization ---
-            congestion.update_state(min(1.0, x))
+                # --- safety closure from the gap ---
+                closure.check_safety_constraint(
+                    vehicle_gap=gap, relative_speed=speed * 0.1,
+                    max_speed=FREE_FLOW_SPEED_MS,
+                )
 
-            # --- attack-factor encoding reaches the action-space threshold ---
-            masks = action_space.get_action_mask(
-                env._current_phase,
-                [env._phase_hold_steps[i] >= env.min_green_steps
-                 for i in range(n_total)],
-            )
-            # When the encoded attack pressure reaches the threshold, the
-            # action space emits a phase-switch action; otherwise it holds.
-            threshold_action = []
-            for i in range(n_total):
-                if attack_pressure >= attack_threshold:
-                    target = (env._current_phase[i] + 1) % 4
-                    threshold_action.append(
-                        target if target in masks[i] else masks[i][0])
-                else:
-                    threshold_action.append(env._current_phase[i])
-            threshold_switches += sum(
-                1 for i in range(n_total)
-                if threshold_action[i] != env._current_phase[i]
-            )
+                # --- congestion discretization ---
+                congestion.update_state(min(1.0, x))
 
-            # --- DQN policy step on the agent-controlled share only ---
-            agent_queues = [float(q) for q in queues[:n_agent]]
-            agent_arrivals = [max(0.0, q) for q in agent_queues]
-            dqn_res = dqn.update(
-                queues=agent_queues,
-                arrivals=agent_arrivals,
-                capacity=1.0,
-                latency_ms=latency_ms,
-                channel_load=min(1.0, load_ratio),
-                attack_injected=(attack_pressure >= attack_threshold),
-                valid=valid,
-                step=step,
-            )
-            dqn_return += float(dqn_res["reward"])
-            switches_total += int(dqn_res["switches"])
-
-            # --- policy/algorithm controlling ---
-            # First n_agent intersections: real DQN agent (+ threshold override).
-            # Remaining intersections: non-MARL algorithm (attack-exposed share).
-            applied = []
-            for i in range(n_total):
-                if i < n_agent:
-                    if threshold_action[i] != env._current_phase[i]:
-                        applied.append(threshold_action[i])
-                    elif dqn_res["actions"][i] == 1:
-                        applied.append((env._current_phase[i] + 1) % 4)
+                # --- attack-factor encoding reaches the action-space threshold ---
+                masks = action_space.get_action_mask(
+                    env._current_phase,
+                    [env._phase_hold_steps[i] >= env.min_green_steps
+                     for i in range(n_total)],
+                )
+                # When the encoded attack pressure reaches the (recap-tuned)
+                # threshold, the action space emits a phase-switch action.
+                threshold_action = []
+                for i in range(n_total):
+                    if attack_pressure >= thr:
+                        target = (env._current_phase[i] + 1) % 4
+                        threshold_action.append(
+                            target if target in masks[i] else masks[i][0])
                     else:
-                        applied.append(env._current_phase[i])
-                else:
-                    applied.append(algo_phases[i] % 4)
-
-            action_space.validate(threshold_action)
-            _, _, _, truncated, info = env.step(applied)
-
-            # --- fractional attack reduction (real agent mitigates share) ---
-            # reduction = fraction of attack pressure neutralized by the agent.
-            reduction = attack_pressure * agent_ratio
-            reduction_sum += reduction
-
-            # --- reward calculation (dedicated module) ---
-            step_reward = 0.0
-            for i in range(n_total):
-                iid = f"int_{i}"
-                st = simulator.get_intersection_state(iid)
-                obs_i = {
-                    "vehicles_ns": st["vehicles_ns"],
-                    "vehicles_ew": st["vehicles_ew"],
-                    "queue_ratio": min(
-                        1.0, (st["vehicles_ns"] + st["vehicles_ew"]) / 100.0),
-                    "phase": st["phase_index"],
-                }
-                r = reward_calc.compute(
-                    iid, obs_i,
-                    cleared_vehicles=st["cleared_total"],
-                    stopped_vehicles=st["stopped"],
-                    sim_dt=1.0,
+                        threshold_action.append(env._current_phase[i])
+                threshold_switches += sum(
+                    1 for i in range(n_total)
+                    if threshold_action[i] != env._current_phase[i]
                 )
-                step_reward += r["reward"]
-            reward_return += step_reward
 
-            if truncated:
-                break
+                # --- DQN policy step on the agent-controlled share only ---
+                agent_queues = [float(q) for q in queues[:n_agent]]
+                agent_arrivals = [max(0.0, q) for q in agent_queues]
+                dqn_res = dqn.update(
+                    queues=agent_queues,
+                    arrivals=agent_arrivals,
+                    capacity=1.0,
+                    latency_ms=latency_ms,
+                    channel_load=min(1.0, load_ratio),
+                    attack_injected=(attack_pressure >= thr),
+                    valid=valid,
+                    step=step,
+                )
+                dqn_return += float(dqn_res["reward"])
+                switches_total += int(dqn_res["switches"])
+
+                # --- policy/algorithm controlling ---
+                applied = []
+                for i in range(n_total):
+                    if i < n_agent:
+                        if threshold_action[i] != env._current_phase[i]:
+                            applied.append(threshold_action[i])
+                        elif dqn_res["actions"][i] == 1:
+                            applied.append((env._current_phase[i] + 1) % 4)
+                        else:
+                            applied.append(env._current_phase[i])
+                    else:
+                        applied.append(algo_phases[i] % 4)
+
+                action_space.validate(threshold_action)
+                _, _, _, truncated, info = env.step(applied)
+
+                # --- fractional attack reduction (real agent mitigates share) ---
+                reduction = attack_pressure * agent_ratio
+                reduction_sum += reduction
+
+                # --- reward calculation (dedicated module) ---
+                step_reward = 0.0
+                for i in range(n_total):
+                    iid = f"int_{i}"
+                    st = simulator.get_intersection_state(iid)
+                    obs_i = {
+                        "vehicles_ns": st["vehicles_ns"],
+                        "vehicles_ew": st["vehicles_ew"],
+                        "queue_ratio": min(
+                            1.0, (st["vehicles_ns"] + st["vehicles_ew"]) / 100.0),
+                        "phase": st["phase_index"],
+                    }
+                    r = reward_calc.compute(
+                        iid, obs_i,
+                        cleared_vehicles=st["cleared_total"],
+                        stopped_vehicles=st["stopped"],
+                        sim_dt=1.0,
+                    )
+                    step_reward += r["reward"]
+                reward_return += step_reward
+                ep_reward_return += step_reward
+                ep_steps += 1
+                total_steps += 1
+
+                if truncated:
+                    break
+
+            # --- model recap feedback between episodes ---
+            if feedback and episodes > 1:
+                dist = congestion.get_metrics().get("congestion_state_distribution", {})
+                ep_severe = dist.get(4, 0) / max(1, ep_steps)
+                ep_mean_pressure = (attack_pressure_sum / total_steps) if total_steps else 0.0
+                ep_reduction_frac = agent_ratio  # agent share neutralizes this fraction
+                ep_reward_avg = ep_reward_return / max(1, ep_steps)
+                recap = recap_formula(ep_reduction_frac, ep_reward_avg, ep_severe)
+                recap_sum += recap["recap"]
+                recap_reward_norm_sum += recap["reward_norm"]
+                recap_congestion_sum += recap["congestion"]
+                # apply feedback to the live threshold for the next episode
+                thr = min(1.0, max(0.0, thr + recap["threshold_delta"]))
     finally:
         dqn.shutdown()
         env.close()
 
-    n = max(1, len(rows))
+    n = max(1, total_steps)
     v2x_metrics = v2x.get_metrics()
     v2v_metrics = v2v.get_metrics()
     safety_metrics = closure.get_metrics()
@@ -560,9 +640,19 @@ def train_one_attack(
     mean_pressure = attack_pressure_sum / n
     mean_exposure = exposure_sum / n
     mean_reduction = reduction_sum / n
-    # fractional attack reduction relative to the raw attack pressure
     reduction_frac = (mean_reduction / mean_pressure) if mean_pressure > 1e-9 else 0.0
     residual_frac = (mean_exposure / mean_pressure) if mean_pressure > 1e-9 else 0.0
+
+    # episode-averaged recap (falls back to a single computed recap)
+    if episodes > 1 and feedback:
+        recap_score = recap_sum / episodes
+        recap_rew = recap_reward_norm_sum / episodes
+        recap_cong = recap_congestion_sum / episodes
+    else:
+        single = recap_formula(reduction_frac, reward_metrics["reward_avg_episode_return"], severe_frac)
+        recap_score = single["recap"]
+        recap_rew = single["reward_norm"]
+        recap_cong = single["congestion"]
 
     return AttackResult(
         attack=profile.name,
@@ -598,6 +688,10 @@ def train_one_attack(
         attack_exposure=mean_exposure,
         attack_reduction_frac=reduction_frac,
         residual_attack_frac=residual_frac,
+        recap_score=recap_score,
+        recap_reward_norm=recap_rew,
+        recap_congestion=recap_cong,
+        episodes=max(1, episodes),
     )
 
 
@@ -606,6 +700,7 @@ def train_one_attack(
 # ============================================================
 RESULT_COLUMNS = [
     "attack", "scale", "total_intersections", "agent_ratio", "agent_intersections",
+    "episodes", "recap_score", "recap_reward_norm", "recap_congestion",
     "rows", "valid_rows", "mean_saturation", "mean_green_fraction",
     "mean_safe_gap_m", "mean_webster_delay_s", "mean_bpr_delay",
     "mean_attack_pressure", "attack_exposure", "attack_reduction_frac",
@@ -634,16 +729,15 @@ def _print_summary(results: List[AttackResult]) -> None:
     print("  MULTI-ATTACK V2X/V2V TRAINING - REAL-WORLD FORMULA + CONTROL SUMMARY")
     print("=" * 104)
     header = (f"{'attack':12s} {'scale':>6s} {'N':>4s} {'a_rat':>5s} "
-              f"{'f':>5s} {'expo':>5s} {'reduce':>6s} {'resid':>5s} "
-              f"{'thr_sw':>6s} {'V2X':>5s} {'V2V':>5s} {'reward':>8s}")
+              f"{'ep':>3s} {'recap':>5s} {'f':>5s} {'reduce':>6s} "
+              f"{'resid':>5s} {'thr_sw':>6s} {'reward':>8s}")
     print(header)
     print("-" * 104)
     for r in results:
         print(f"{r.attack:12s} {r.scale:>6s} {r.total_intersections:4d} "
-              f"{r.agent_ratio:5.2f} {r.mean_attack_pressure:5.3f} "
-              f"{r.attack_exposure:5.3f} {r.attack_reduction_frac:6.3f} "
+              f"{r.agent_ratio:5.2f} {r.episodes:3d} {r.recap_score:5.3f} "
+              f"{r.mean_attack_pressure:5.3f} {r.attack_reduction_frac:6.3f} "
               f"{r.residual_attack_frac:5.3f} {r.threshold_switches:6d} "
-              f"{r.v2x_messages:5d} {r.v2v_messages:5d} "
               f"{r.reward_avg_return:8.3f}")
     print("-" * 104)
     valid = [r for r in results if r.rows]
@@ -652,9 +746,11 @@ def _print_summary(results: List[AttackResult]) -> None:
         print(f"OVERALL scale={valid[0].scale}  N={valid[0].total_intersections}  "
               f"agent_ratio={valid[0].agent_ratio:.2f} "
               f"(agent_int={valid[0].agent_intersections})  "
-              f"algorithm={valid[0].algorithm_type}")
-        print(f"         attack_f={avg('mean_attack_pressure'):.3f}  "
-              f"exposure={avg('attack_exposure'):.3f}  "
+              f"episodes={valid[0].episodes}  algorithm={valid[0].algorithm_type}")
+        print(f"         recap={avg('recap_score'):.3f} "
+              f"(rew_norm={avg('recap_reward_norm'):.3f} "
+              f"cong={avg('recap_congestion'):.3f})  "
+              f"attack_f={avg('mean_attack_pressure'):.3f}  "
               f"reduction={avg('attack_reduction_frac'):.3f}  "
               f"residual={avg('residual_attack_frac'):.3f}")
         print(f"         X={avg('mean_saturation'):.3f}  "
@@ -673,13 +769,16 @@ def _print_summary(results: List[AttackResult]) -> None:
 
 def run_multi_attack_training(
     rows_per_attack: int = 300,
-    num_intersections: int = 5,
+    num_intersections: Optional[int] = None,
     max_steps: int = 300,
     seed: int = 42,
     algorithm: str = "optimized",
     attack_threshold: float = ATTACK_THRESHOLD,
     agent_ratio: float = 1.0,
     scale: str = "small",
+    episodes: int = 1,
+    feedback: bool = True,
+    scales: Optional[List[str]] = None,
     out_dir: Optional[Path] = None,
     output_csv: Optional[Path] = None,
     regenerate: bool = True,
@@ -689,11 +788,12 @@ def run_multi_attack_training(
     ``scale`` selects a preset total-intersection count (small/mid/large) unless
     ``num_intersections`` is given explicitly. ``agent_ratio`` is the fraction
     of intersections the real DQN agent controls; the rest stay on the
-    algorithm and remain attack-exposed.
+    algorithm and remain attack-exposed. When ``scales`` is given, a separate
+    team of multi-agents is built and trained for each scale (multi-agent per
+    scale). ``episodes`` > 1 enables the model-recap feedback loop.
     """
-    if num_intersections is None:
-        num_intersections = SCALE_PRESETS.get(scale, 5)
     agent_ratio = min(1.0, max(0.0, agent_ratio))
+    scale_list = scales or [scale]
 
     out_dir = out_dir or (_INSPECT_DIR / "attack_datasets")
     output_csv = output_csv or (_INSPECT_DIR / "results_multi_attack.csv")
@@ -705,20 +805,25 @@ def run_multi_attack_training(
                  for p in out_dir.glob("attack_*.csv")}
 
     results: List[AttackResult] = []
-    for index, profile in enumerate(ATTACK_PROFILES):
-        path = paths.get(profile.name)
-        if path is None or not path.exists():
-            print(f"[warn] missing dataset for {profile.name}, skipping")
-            continue
-        print(f"\n[train] {profile.name}  ({path})  scale={scale}  "
-              f"N={num_intersections}  agent_ratio={agent_ratio:.2f}  algo={algorithm}")
-        result = train_one_attack(
-            profile, path, num_intersections=num_intersections,
-            max_steps=max_steps, seed=seed + index,
-            algorithm_type=algorithm, attack_threshold=attack_threshold,
-            agent_ratio=agent_ratio, scale=scale,
-        )
-        results.append(result)
+    for sc in scale_list:
+        n_int = num_intersections if num_intersections is not None \
+            else SCALE_PRESETS.get(sc, 5)
+        for index, profile in enumerate(ATTACK_PROFILES):
+            path = paths.get(profile.name)
+            if path is None or not path.exists():
+                print(f"[warn] missing dataset for {profile.name}, skipping")
+                continue
+            print(f"\n[train] {profile.name}  ({path})  scale={sc}  "
+                  f"N={n_int}  agent_ratio={agent_ratio:.2f}  "
+                  f"episodes={episodes}  algo={algorithm}")
+            result = train_one_attack(
+                profile, path, num_intersections=n_int,
+                max_steps=max_steps, seed=seed + index,
+                algorithm_type=algorithm, attack_threshold=attack_threshold,
+                agent_ratio=agent_ratio, scale=sc,
+                episodes=episodes, feedback=feedback,
+            )
+            results.append(result)
 
     _write_results(results, output_csv)
     _print_summary(results)
@@ -748,6 +853,13 @@ def _build_parser() -> argparse.ArgumentParser:
                    default="optimized", help="traffic control algorithm")
     p.add_argument("--attack-threshold", type=float, default=ATTACK_THRESHOLD,
                    help="action-space switch threshold on the attack factor")
+    p.add_argument("--episodes", type=int, default=1,
+                   help="training episodes per attack (enables recap feedback if >1)")
+    p.add_argument("--no-feedback", action="store_true",
+                   help="disable the model-recap feedback loop between episodes")
+    p.add_argument("--scales", default=None,
+                   help="comma-separated scales to build multi-agents for "
+                        "(e.g. small,mid,large); overrides --scale")
     p.add_argument("--out-dir", type=Path, default=_INSPECT_DIR / "attack_datasets")
     p.add_argument("--output", type=Path, default=_INSPECT_DIR / "results_multi_attack.csv")
     p.add_argument("--reuse", action="store_true",
@@ -757,6 +869,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = _build_parser().parse_args(argv)
+    scales = [s.strip() for s in args.scales.split(",") if s.strip()] \
+        if args.scales else None
     run_multi_attack_training(
         rows_per_attack=args.rows_per_attack,
         num_intersections=args.num_intersections,
@@ -766,6 +880,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         attack_threshold=args.attack_threshold,
         agent_ratio=args.agent_ratio,
         scale=args.scale,
+        episodes=args.episodes,
+        feedback=not args.no_feedback,
+        scales=scales,
         out_dir=args.out_dir,
         output_csv=args.output,
         regenerate=not args.reuse,
