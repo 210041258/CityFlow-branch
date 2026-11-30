@@ -2,6 +2,19 @@
 
 Covers initialization, component calculations, episode tracking, metrics,
 and edge cases. Uses pytest with parameterized tests to reduce duplication.
+
+The suite adds, beyond the original coverage:
+  * boundary conditions for every clamp (queue pressure saturation, wait
+    penalty saturation threshold, throughput soft cap threshold, fairness
+    exact tie and full starvation);
+  * determinism (same obs -> identical reward across calls) and phase
+    symmetry (swapping approaches and the green phase yields the same
+    fairness penalty);
+  * intersection independence (bookkeeping never leaks across ids, and an
+    unknown intersection starts at episode return 0);
+  * observation immutability (the calculator never mutates the obs dict it
+    is handed);
+  * episode-accumulation linearity and metric-shape invariants.
 """
 
 import pytest
@@ -358,6 +371,263 @@ class TestEdgeCases:
         rc = RewardCalculator(max_queue_per_lane=0)
         with pytest.raises(ZeroDivisionError):
             rc.compute("i0", {"vehicles_ns": 10, "vehicles_ew": 0, "queue_ratio": 1.0, "phase": 0})
+
+
+# ---------------------------------------------------------------------------
+# Boundary conditions — each clamp checked at the exact threshold where it
+# engages, and at a value just past it.
+# ---------------------------------------------------------------------------
+
+class TestComponentBoundaries:
+    """Threshold-level checks for every component clamp."""
+
+    def setup_method(self):
+        self.rc = RewardCalculator(wait_penalty_horizon=300)
+
+    def test_queue_pressure_at_exact_saturation(self):
+        # total == max_queue_per_lane and fully imbalanced -> 0.6*1 + 0.4*1 = 1.0
+        obs = {"vehicles_ns": 100, "vehicles_ew": 0, "queue_ratio": 1.0, "phase": 0}
+        assert self.rc.compute("i0", obs)["components"]["queue_pressure"] == pytest.approx(1.0, abs=1e-6)
+
+    def test_queue_pressure_just_below_saturation(self):
+        # total just under max_queue -> value just under 1.0 (not clamped by a
+        # hard cap, but the natural formula stays below 1).
+        obs = {"vehicles_ns": 99, "vehicles_ew": 0, "queue_ratio": 1.0, "phase": 0}
+        v = self.rc.compute("i0", obs)["components"]["queue_pressure"]
+        assert v < 1.0
+        assert v == pytest.approx(0.6 * 0.99 + 0.4 * 1.0, abs=1e-6)
+
+    def test_wait_penalty_at_exact_saturation_threshold(self):
+        # stopped*sim_dt == horizon -> exactly 1.0 (the clamp boundary).
+        obs = {"vehicles_ns": 0, "vehicles_ew": 0, "queue_ratio": 0.5, "phase": 0}
+        v = self.rc.compute("i0", obs, stopped_vehicles=100, sim_dt=3.0)["components"]["wait_penalty"]
+        assert v == pytest.approx(1.0, abs=1e-6)
+
+    def test_wait_penalty_just_below_saturation(self):
+        obs = {"vehicles_ns": 0, "vehicles_ew": 0, "queue_ratio": 0.5, "phase": 0}
+        v = self.rc.compute("i0", obs, stopped_vehicles=99, sim_dt=3.0)["components"]["wait_penalty"]
+        assert v < 1.0
+        assert v == pytest.approx(99 * 3 / 300, abs=1e-6)
+
+    def test_throughput_at_exact_soft_cap(self):
+        # delta == soft_cap -> exactly 1.0.
+        obs = {"vehicles_ns": 0, "vehicles_ew": 0, "queue_ratio": 0.5, "phase": 0}
+        v = self.rc.compute("i0", obs, cleared_vehicles=10)["components"]["throughput_gain"]
+        assert v == pytest.approx(1.0, abs=1e-6)
+
+    def test_throughput_just_below_soft_cap(self):
+        obs = {"vehicles_ns": 0, "vehicles_ew": 0, "queue_ratio": 0.5, "phase": 0}
+        v = self.rc.compute("i0", obs, cleared_vehicles=9)["components"]["throughput_gain"]
+        assert v < 1.0
+        assert v == pytest.approx(0.9, abs=1e-6)
+
+    def test_fairness_exact_tie_is_zero(self):
+        # Equal queues on both approaches: no starvation regardless of phase.
+        for phase in (0, 1):
+            obs = {"vehicles_ns": 10, "vehicles_ew": 10, "queue_ratio": 0.5, "phase": phase}
+            v = self.rc.compute("i0", obs)["components"]["fairness_penalty"]
+            assert v == pytest.approx(0.0, abs=1e-6)
+
+    def test_fairness_full_starvation_is_one(self):
+        # Green serves an empty approach while the other is fully loaded.
+        obs = {"vehicles_ns": 0, "vehicles_ew": 50, "queue_ratio": 0.5, "phase": 0}
+        v = self.rc.compute("i0", obs)["components"]["fairness_penalty"]
+        assert v == pytest.approx(1.0, abs=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# Determinism and symmetry.
+# ---------------------------------------------------------------------------
+
+class TestDeterminismAndSymmetry:
+    """Same observation yields identical results; phase/queue swaps commute."""
+
+    def setup_method(self):
+        self.rc = RewardCalculator()
+
+    def test_repeated_compute_is_identical(self):
+        obs = {"vehicles_ns": 10, "vehicles_ew": 5, "queue_ratio": 0.5, "phase": 0}
+        r1 = self.rc.compute("i0", obs, cleared_vehicles=3, stopped_vehicles=2, sim_dt=1.0)
+        # Use a fresh intersection id so throughput bookkeeping resets, then
+        # compare only the obs-derived components + reward structure.
+        r2 = self.rc.compute("i1", obs, cleared_vehicles=3, stopped_vehicles=2, sim_dt=1.0)
+        assert r1["components"]["queue_pressure"] == r2["components"]["queue_pressure"]
+        assert r1["components"]["wait_penalty"] == r2["components"]["wait_penalty"]
+        assert r1["components"]["fairness_penalty"] == r2["components"]["fairness_penalty"]
+        assert r1["components"]["throughput_gain"] == r2["components"]["throughput_gain"]
+        assert r1["reward"] == r2["reward"]
+
+    def test_fairness_symmetric_under_phase_swap(self):
+        # Swapping (v_ns, phase=0) <-> (v_ew, phase=1) is the same physical
+        # situation rotated 90 degrees, so the penalty must be identical.
+        obs_a = {"vehicles_ns": 1, "vehicles_ew": 10, "queue_ratio": 0.5, "phase": 0}
+        obs_b = {"vehicles_ns": 10, "vehicles_ew": 1, "queue_ratio": 0.5, "phase": 1}
+        pa = self.rc.compute("i0", obs_a)["components"]["fairness_penalty"]
+        pb = self.rc.compute("i1", obs_b)["components"]["fairness_penalty"]
+        assert pa == pytest.approx(pb, abs=1e-6)
+
+    def test_queue_pressure_symmetric_under_approach_swap(self):
+        # Queue pressure is a function of |v_ns - v_ew| and total, so swapping
+        # the two approaches must leave it unchanged.
+        obs_a = {"vehicles_ns": 30, "vehicles_ew": 10, "queue_ratio": 0.5, "phase": 0}
+        obs_b = {"vehicles_ns": 10, "vehicles_ew": 30, "queue_ratio": 0.5, "phase": 0}
+        qa = self.rc.compute("i0", obs_a)["components"]["queue_pressure"]
+        qb = self.rc.compute("i1", obs_b)["components"]["queue_pressure"]
+        assert qa == pytest.approx(qb, abs=1e-6)
+
+    def test_reward_deterministic_across_instances(self):
+        # Two calculators with the same config produce the same reward for the
+        # same obs (guards against accidental use of instance-level RNG or
+        # unordered iteration in the formula).
+        rc2 = RewardCalculator()
+        obs = {"vehicles_ns": 10, "vehicles_ew": 5, "queue_ratio": 0.5, "phase": 0}
+        r1 = self.rc.compute("i0", obs, cleared_vehicles=4, stopped_vehicles=2, sim_dt=1.0)
+        r2 = rc2.compute("i0", obs, cleared_vehicles=4, stopped_vehicles=2, sim_dt=1.0)
+        assert r1["reward"] == pytest.approx(r2["reward"], abs=1e-9)
+
+
+# ---------------------------------------------------------------------------
+# Intersection independence.
+# ---------------------------------------------------------------------------
+
+class TestIntersectionIndependence:
+    """Per-intersection bookkeeping never leaks across ids."""
+
+    def setup_method(self):
+        self.rc = RewardCalculator(num_intersections=3)
+        self.obs = {"vehicles_ns": 0, "vehicles_ew": 0, "queue_ratio": 0.5, "phase": 0}
+
+    def test_unknown_intersection_return_is_zero(self):
+        # An intersection that has never been computed on reports return 0.
+        assert self.rc.get_episode_return("never_seen") == 0.0
+
+    def test_throughput_independent_across_intersections(self):
+        # Two intersections each seeing cleared=5 for the first time both get
+        # the full gain; one does not consume the other's baseline.
+        r0 = self.rc.compute("int_0", self.obs, cleared_vehicles=5)
+        r1 = self.rc.compute("int_1", self.obs, cleared_vehicles=5)
+        assert r0["components"]["throughput_gain"] == pytest.approx(0.5, abs=1e-6)
+        assert r1["components"]["throughput_gain"] == pytest.approx(0.5, abs=1e-6)
+
+    def test_reset_one_intersection_does_not_touch_others(self):
+        self.rc.compute("int_0", self.obs, cleared_vehicles=10)
+        self.rc.compute("int_1", self.obs, cleared_vehicles=10)
+        return_before = self.rc.get_episode_return("int_1")
+        self.rc.reset_episode("int_0")
+        # int_0 is cleared, int_1 is untouched.
+        assert self.rc.get_episode_return("int_0") == 0.0
+        assert self.rc.get_episode_return("int_1") == pytest.approx(return_before, abs=1e-9)
+
+    def test_reset_one_clears_only_its_throughput_bookkeeping(self):
+        # After resetting int_0, a repeated cleared count there gives full
+        # gain again, while int_1 still treats it as no-change.
+        self.rc.compute("int_0", self.obs, cleared_vehicles=10)
+        self.rc.compute("int_1", self.obs, cleared_vehicles=10)
+        self.rc.reset_episode("int_0")
+        r0 = self.rc.compute("int_0", self.obs, cleared_vehicles=10)
+        r1 = self.rc.compute("int_1", self.obs, cleared_vehicles=10)
+        assert r0["components"]["throughput_gain"] == pytest.approx(1.0, abs=1e-6)
+        assert r1["components"]["throughput_gain"] == pytest.approx(0.0, abs=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# Observation immutability — the calculator must never mutate its input.
+# ---------------------------------------------------------------------------
+
+class TestObservationImmutability:
+    """compute() treats the observation as read-only."""
+
+    def setup_method(self):
+        self.rc = RewardCalculator()
+
+    def test_obs_dict_unchanged_after_compute(self):
+        obs = {"vehicles_ns": 10, "vehicles_ew": 5, "queue_ratio": 0.5, "phase": 0}
+        snapshot = dict(obs)
+        self.rc.compute("i0", obs, cleared_vehicles=3, stopped_vehicles=2, sim_dt=1.0)
+        assert obs == snapshot
+
+    def test_obs_not_mutated_across_repeated_calls(self):
+        obs = {"vehicles_ns": 10, "vehicles_ew": 5, "queue_ratio": 0.5, "phase": 0}
+        snapshot = dict(obs)
+        for i in range(5):
+            self.rc.compute(f"i{i}", obs, cleared_vehicles=i, stopped_vehicles=i, sim_dt=1.0)
+        assert obs == snapshot
+
+    def test_missing_keys_do_not_cause_insertion(self):
+        # An empty obs must stay empty; the calculator fills in defaults
+        # internally rather than writing them back into the caller's dict.
+        obs: dict = {}
+        self.rc.compute("i0", obs)
+        assert obs == {}
+
+
+# ---------------------------------------------------------------------------
+# Episode accumulation linearity and metrics shape.
+# ---------------------------------------------------------------------------
+
+class TestEpisodeAccumulation:
+    """Episode return is additive across steps and resettable per id."""
+
+    def setup_method(self):
+        self.rc = RewardCalculator()
+        self.obs = {"vehicles_ns": 0, "vehicles_ew": 0, "queue_ratio": 0.5, "phase": 0}
+
+    def test_return_grows_by_each_step_reward(self):
+        r1 = self.rc.compute("i0", self.obs, cleared_vehicles=10)
+        after_one = self.rc.get_episode_return("i0")
+        r2 = self.rc.compute("i0", self.obs, cleared_vehicles=20)
+        after_two = self.rc.get_episode_return("i0")
+        # Second step: cleared went 10 -> 20, delta 10, gain 1.0, reward 0.2.
+        assert after_two == pytest.approx(after_one + r2["reward"], abs=1e-9)
+        assert after_one == pytest.approx(r1["reward"], abs=1e-9)
+
+    def test_zero_reward_step_does_not_move_return(self):
+        # With no cleared delta and no wait, the reward is purely the negative
+        # queue/fairness contribution, which is zero on an empty intersection.
+        self.rc.compute("i0", self.obs, cleared_vehicles=0, stopped_vehicles=0, sim_dt=1.0)
+        assert self.rc.get_episode_return("i0") == pytest.approx(0.0, abs=1e-9)
+
+    def test_reset_to_zero_then_accumulates_again(self):
+        self.rc.compute("i0", self.obs, cleared_vehicles=10)
+        self.rc.reset_episode("i0")
+        assert self.rc.get_episode_return("i0") == 0.0
+        self.rc.compute("i0", self.obs, cleared_vehicles=10)
+        assert self.rc.get_episode_return("i0") != 0.0
+
+
+class TestMetricsShape:
+    """get_metrics() always reports the full key set, even when empty."""
+
+    def test_empty_metrics_has_all_keys(self):
+        rc = RewardCalculator()
+        m = rc.get_metrics()
+        for key in (
+            "reward_intersections_tracked",
+            "reward_avg_episode_return",
+            "reward_max_episode_return",
+            "reward_min_episode_return",
+        ):
+            assert key in m
+        for comp in RewardCalculator.COMPONENTS:
+            assert f"reward_avg_{comp}" in m
+
+    def test_metrics_avg_return_matches_manual_average(self):
+        rc = RewardCalculator(num_intersections=2)
+        obs = {"vehicles_ns": 0, "vehicles_ew": 0, "queue_ratio": 0.5, "phase": 0}
+        rc.compute("int_0", obs, cleared_vehicles=10)
+        rc.compute("int_1", obs, cleared_vehicles=10)
+        returns = [rc.get_episode_return(i) for i in ("int_0", "int_1")]
+        m = rc.get_metrics()
+        assert m["reward_avg_episode_return"] == pytest.approx(sum(returns) / 2, abs=1e-9)
+        assert m["reward_max_episode_return"] == pytest.approx(max(returns), abs=1e-9)
+        assert m["reward_min_episode_return"] == pytest.approx(min(returns), abs=1e-9)
+
+    def test_metrics_tracked_count_matches_active_intersections(self):
+        rc = RewardCalculator(num_intersections=3)
+        obs = {"vehicles_ns": 0, "vehicles_ew": 0, "queue_ratio": 0.5, "phase": 0}
+        rc.compute("int_0", obs, cleared_vehicles=1)
+        rc.compute("int_2", obs, cleared_vehicles=1)
+        assert rc.get_metrics()["reward_intersections_tracked"] == 2
 
 
 if __name__ == "__main__":
