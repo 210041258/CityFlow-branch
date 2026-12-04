@@ -1,4 +1,7 @@
-set(SOURCE_FILES simple_run.cpp)
+set(SOURCE_FILES
+    simple_run.cpp
+    complex_run.cpp
+)
 
 foreach(SRC_PATH ${SOURCE_FILES})
     get_filename_component(SRC_NAME ${SRC_PATH} NAME)
