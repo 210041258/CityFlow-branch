@@ -1,55 +1,54 @@
+// =============================================================================
+// flow.h
+// =============================================================================
 #ifndef CITYFLOW_FLOW_H
 #define CITYFLOW_FLOW_H
 
-#include <iostream>
+#include <memory>
+#include <string>
 
-#include "vehicle/vehicle.h"
 #include "flow/route.h"
+#include "vehicle/vehicle.h"
 
 namespace CityFlow {
-    class Engine;
 
-    struct VehicleInfo;
+class Engine;
 
-    class Flow {
-        friend class Archive;
-    private:
-        VehicleInfo vehicleTemplate;
-        std::shared_ptr<const Route> route;
-        double interval;
-        double nowTime = 0;
-        double currentTime = 0;
-        int startTime = 0;
-        int endTime = -1;
-        int cnt = 0;
-        Engine *engine;
-        std::string id;
-        bool valid = true;
+class Flow {
+    friend class Archive;
 
-    public:
-        Flow(const VehicleInfo &vehicleTemplate, double timeInterval,
-            Engine *engine, int startTime, int endTime, const std::string &id) 
-            : vehicleTemplate(vehicleTemplate), interval(timeInterval),
-              startTime(startTime), endTime(endTime), engine(engine), id(id) {
-            assert(timeInterval >= 1 || (startTime == endTime));
-            nowTime = interval;
-        }
+public:
+    Flow(const VehicleInfo &vehicleTemplate,
+         double interval,
+         Engine *engine,
+         int startTime,
+         int endTime,
+         std::string id);
 
-        void nextStep(double timeInterval);
+    void nextStep(double timeInterval);
 
-        std::string getId() const;
+    const std::string &getId() const { return id; }
 
-        bool isValid() const { return this->valid; }
+    bool isValid() const { return valid; }
 
-        void setValid(const bool valid) {
-            if (this->valid && !valid)
-                std::cerr << "[warning] Invalid route '" << id << "'. Omitted by default." << std::endl;
-            this->valid = valid;
-        }
+    void setValid(bool value);
 
-        void reset();
+    void reset();
 
-    };
-}
+private:
+    VehicleInfo vehicleTemplate;
+    std::shared_ptr<const Route> route;
+    double interval;
+    double nowTime = 0.0;
+    double currentTime = 0.0;
+    int startTime = 0;
+    int endTime = -1;
+    int cnt = 0;
+    Engine *engine = nullptr;
+    std::string id;
+    bool valid = true;
+};
 
-#endif //CITYFLOW_FLOW_H
+}  // namespace CityFlow
+
+#endif // CITYFLOW_FLOW_H
