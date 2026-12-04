@@ -19,4 +19,5 @@ https://arxiv.org/abs/1611.01142
 Microscopic Traffic Simulation using SUMO
 https://doi.org/10.1109/ITSC.2012.6338689
 
-
+Multi-Agent Deep Reinforcement Learning for Large-scale Traffic Signal Control
+https://arxiv.org/pdf/1903.04527
