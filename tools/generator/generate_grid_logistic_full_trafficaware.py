@@ -2,7 +2,7 @@ import argparse
 import os
 import json
 import numpy as np
-from generate_json_from_grid import gridToRoadnet
+from generate_json_from_grid import gridToRoadnet, expand_channels_to_lanelinks
 
 # Logistic function from your analysis
 def logistic(x, L=302.2328, k=0.0143, x0=101.5374):
@@ -13,6 +13,14 @@ def parse_args():
     parser.add_argument("x", type=float, help="Traffic intensity input for logistic model")
     parser.add_argument("--turn", action="store_true")
     parser.add_argument("--tlPlan", action="store_true")
+    parser.add_argument("--channel-mode", dest="channel_mode", action="store_true",
+                        help="encode each roadLink movement as a single compact channel "
+                             "(one representative path + lane-index lists) instead of N*M "
+                             "per-lane laneLinks each carrying its own spline points. "
+                             "Consumed by the CityFlow fork at commit 39c8ad8.")
+    parser.add_argument("--expand-channels", dest="expand_channels", action="store_true",
+                        help="with --channel-mode, also write a second roadnet file in the "
+                             "stock-CityFlow per-lane laneLinks form expanded from the channels.")
     parser.add_argument("--dir", type=str, default="./")
     return parser.parse_args()
 
@@ -40,7 +48,7 @@ def generate_route(rowNum, colNum, turn=False):
             else:
                 step=min(colNum*2,rowNum*2+1)
             x,y=start
-            route=[]                           
+            route=[]
             cur=0
             for _ in range(step):
                 route.append(f"road_{x}_{y}_{direction[cur]}")
@@ -95,13 +103,30 @@ if __name__=="__main__":
         "numStraightLanes":numStraightLanes,
         "numRightLanes":numRightLanes,
         "laneMaxSpeed":laneMaxSpeed,
-        "tlPlan":args.tlPlan
+        "tlPlan":args.tlPlan,
+        "channelMode":args.channel_mode,
     }
 
-    roadnetFile=os.path.join(args.dir,f"roadnet_{rowNum}_{colNum}{'_turn' if args.turn else ''}.json")
+    suffix = ""
+    if args.turn:
+        suffix += "_turn"
+    if args.channel_mode:
+        suffix += "_channels"
+    roadnetFile=os.path.join(args.dir,f"roadnet_{rowNum}_{colNum}{suffix}.json")
     flowFile=os.path.join(args.dir,f"flow_{rowNum}_{colNum}{'_turn' if args.turn else ''}.json")
 
-    json.dump(gridToRoadnet(**grid), open(roadnetFile,"w"),indent=2)
+    roadnet = gridToRoadnet(**grid)
+    json.dump(roadnet, open(roadnetFile,"w"),indent=2)
+
+    # Optionally also emit a stock-CityFlow per-lane expansion of the
+    # channel-encoded network, so an unmodified CityFlow build can still
+    # load the same scenario.
+    if args.channel_mode and args.expand_channels:
+        lanes_file = roadnetFile[:-5] + ".lanes.json" if roadnetFile.endswith(".json") else roadnetFile + ".lanes.json"
+        json.dump(expand_channels_to_lanelinks(roadnet), open(lanes_file, "w"), indent=2)
+        print(f"Generated: {roadnetFile} (channels) & {lanes_file} (expanded) & {flowFile}")
+    else:
+        print(f"Generated: {roadnetFile} & {flowFile}")
 
     vehicle_template={
         "length":5.0,
@@ -126,4 +151,3 @@ if __name__=="__main__":
             "endTime":-1
         })
     json.dump(flow, open(flowFile,"w"),indent=2)
-    print(f"Generated: {roadnetFile} & {flowFile}")
