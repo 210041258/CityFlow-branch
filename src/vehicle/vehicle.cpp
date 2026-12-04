@@ -27,7 +27,7 @@ namespace CityFlow {
 
     Vehicle::Vehicle(const Vehicle &vehicle, const std::string &id, Engine *engine, Flow *flow)
         : vehicleInfo(vehicle.vehicleInfo), controllerInfo(this, vehicle.controllerInfo),
-          laneChangeInfo(vehicle.laneChangeInfo), buffer(vehicle.buffer), 
+          laneChangeInfo(vehicle.laneChangeInfo), buffer(vehicle.buffer),
           id(id), engine(engine), laneChange(std::make_shared<SimpleLaneChange>(this)),
           flow(flow){
         while (engine->checkPriority(priority = engine->rnd()));
@@ -104,7 +104,7 @@ namespace CityFlow {
         }
     }
 
-    void Vehicle::update() { // TODO: use something like reflection?
+    void Vehicle::update() {
         if (buffer.isEndSet) {
             controllerInfo.end = buffer.end;
             buffer.isEndSet = false;
@@ -142,7 +142,6 @@ namespace CityFlow {
         }
     }
 
-
     std::pair<Point, Point> Vehicle::getCurPos() const {
         std::pair<Point, Point> ret;
         ret.first = controllerInfo.drivable->getPointByDistance(controllerInfo.dis);
@@ -155,47 +154,51 @@ namespace CityFlow {
     }
 
     void Vehicle::updateLeaderAndGap(Vehicle *leader) {
+        controllerInfo.leader = nullptr;
+        controllerInfo.gap = std::numeric_limits<double>::max();
+
         if (leader != nullptr && leader->getCurDrivable() == getCurDrivable()) {
             controllerInfo.leader = leader;
             controllerInfo.gap = leader->getDistance() - leader->getLen() - controllerInfo.dis;
-        } else {
-            controllerInfo.leader = nullptr;
-            Drivable *drivable = nullptr;
-            Vehicle *candidateLeader = nullptr;
-            double candidateGap = 0;
-            double dis = controllerInfo.drivable->getLength() - controllerInfo.dis;
-            for (int i = 0; ; ++i) {
-                drivable = getNextDrivable(i);
-                if (drivable == nullptr) return;
-                if (drivable->isLaneLink()) { // if laneLink, check all laneLink start from previous lane, because lanelinks may overlap 
-                    for (auto laneLink : static_cast<LaneLink *>(drivable)->getStartLane()->getLaneLinks()) {
-                        if ((candidateLeader = laneLink->getLastVehicle()) != nullptr) {
-                            candidateGap = dis + candidateLeader->getDistance() - candidateLeader->getLen();
-                            if (controllerInfo.leader == nullptr || candidateGap < controllerInfo.gap) {
-                                controllerInfo.leader = candidateLeader;
-                                controllerInfo.gap = candidateGap;
-                            }
-                        }
-                    }
-                    if (controllerInfo.leader) return;
-                } else {
-                    if ((controllerInfo.leader = drivable->getLastVehicle()) != nullptr) {
-                        controllerInfo.gap =
-                                dis + controllerInfo.leader->getDistance() - controllerInfo.leader->getLen();
-                        return;
-                    }
-                }
-
-                dis += drivable->getLength();
-                if (dis > vehicleInfo.maxSpeed * vehicleInfo.maxSpeed / vehicleInfo.usualNegAcc / 2 +
-                          vehicleInfo.maxSpeed * engine->getInterval() * 2)
-                    return;
-            }
             return;
         }
+
+        const double horizon = controllerInfo.approachingIntersectionDistance;
+        double dis = controllerInfo.drivable->getLength() - controllerInfo.dis;
+        if (dis > horizon) return;
+
+        Vehicle *candidateLeader = nullptr;
+
+        for (int i = 0; dis <= horizon; ++i) {
+            Drivable *drivable = getNextDrivable(i);
+            if (drivable == nullptr) return;
+
+            if (drivable->isLaneLink()) {
+                for (auto *laneLink : static_cast<LaneLink *>(drivable)->getStartLane()->getLaneLinks()) {
+                    candidateLeader = laneLink->getLastVehicle();
+                    if (candidateLeader != nullptr) {
+                        const double candidateGap =
+                            dis + candidateLeader->getDistance() - candidateLeader->getLen();
+                        if (candidateGap < controllerInfo.gap) {
+                            controllerInfo.leader = candidateLeader;
+                            controllerInfo.gap = candidateGap;
+                        }
+                    }
+                }
+                if (controllerInfo.leader != nullptr) return;
+            } else {
+                candidateLeader = drivable->getLastVehicle();
+                if (candidateLeader != nullptr) {
+                    controllerInfo.leader = candidateLeader;
+                    controllerInfo.gap =
+                        dis + candidateLeader->getDistance() - candidateLeader->getLen();
+                    return;
+                }
+            }
+
+            dis += drivable->getLength();
+        }
     }
-
-
 
     double Vehicle::getNoCollisionSpeed(double vL, double dL, double vF, double dF, double gap, double interval,
                                         double targetGap) const {
@@ -208,28 +211,23 @@ namespace CityFlow {
         return min2double(v1, v2);
     }
 
-    // should be move to seperate CarFollowing (Controller?) class later?
     double Vehicle::getCarFollowSpeed(double interval) {
         Vehicle *leader = getLeader();
         if (leader == nullptr) return hasSetCustomSpeed() ? buffer.customSpeed : vehicleInfo.maxSpeed;
 
-        // collision free
         double v = getNoCollisionSpeed(leader->getSpeed(), leader->getMaxNegAcc(), vehicleInfo.speed,
                                        vehicleInfo.maxNegAcc, controllerInfo.gap, interval, 0);
 
         if (hasSetCustomSpeed())
             return min2double(buffer.customSpeed, v);
 
-        // safe distance
-        // get relative decel (mimic real scenario)
         double assumeDecel = 0, leaderSpeed = leader->getSpeed();
         if (vehicleInfo.speed > leaderSpeed) {
             assumeDecel = vehicleInfo.speed - leaderSpeed;
         }
         v = min2double(v, getNoCollisionSpeed(leader->getSpeed(), leader->getUsualNegAcc(), vehicleInfo.speed,
                                               vehicleInfo.usualNegAcc, controllerInfo.gap, interval,
-                                              vehicleInfo.minGap
-                                              ));
+                                              vehicleInfo.minGap));
         v = min2double(v,
                        (controllerInfo.gap + (leaderSpeed + assumeDecel / 2) * interval -
                         vehicleInfo.speed * interval / 2) / (vehicleInfo.headwayTime + interval / 2));
@@ -305,15 +303,14 @@ namespace CityFlow {
         return (currentSpeed + nextSpeed) * interval / 2 + (nextSpeed * nextSpeed / dec / 2);
     }
 
-    ControlInfo Vehicle::getNextSpeed(double interval) { // TODO: pass as parameter or not?
+    ControlInfo Vehicle::getNextSpeed(double interval) {
         ControlInfo controlInfo;
         Drivable *drivable = controllerInfo.drivable;
         double v = vehicleInfo.maxSpeed;
-        v = min2double(v, vehicleInfo.speed + vehicleInfo.maxPosAcc * interval); // TODO: random???
+        v = min2double(v, vehicleInfo.speed + vehicleInfo.maxPosAcc * interval);
 
         v = min2double(v, drivable->getMaxSpeed());
 
-        // car follow
         v = min2double(v, getCarFollowSpeed(interval));
 
         if (isIntersectionRelated()) {
@@ -340,10 +337,8 @@ namespace CityFlow {
         const LaneLink *laneLink = nullptr;
         if (nextDrivable && nextDrivable->isLaneLink()) {
             laneLink = (LaneLink *) nextDrivable;
-            if (!laneLink->isAvailable() || !laneLink->getEndLane()->canEnter(
-                    this)) { // not only the first vehicle should follow intersection logic
+            if (!laneLink->isAvailable() || !laneLink->getEndLane()->canEnter(this)) {
                 if (getMinBrakeDistance() > controllerInfo.drivable->getLength() - controllerInfo.dis) {
-                    // TODO: what if it cannot brake before red light?
                 } else {
                     v = min2double(v, getStopBeforeSpeed(controllerInfo.drivable->getLength() - controllerInfo.dis,
                                                          interval));
@@ -351,7 +346,7 @@ namespace CityFlow {
                 }
             }
             if (laneLink->isTurn()) {
-                v = min2double(v, vehicleInfo.turnSpeed); // TODO: define turn speed
+                v = min2double(v, vehicleInfo.turnSpeed);
             }
         }
         if (laneLink == nullptr && controllerInfo.drivable->isLaneLink())
@@ -367,7 +362,7 @@ namespace CityFlow {
             if (!cross->canPass(this, laneLink, distanceToLaneLinkStart)) {
                 v = min2double(v, getStopBeforeSpeed(
                         distanceOnLaneLink - distanceToLaneLinkStart - vehicleInfo.yieldDistance,
-                        interval)); // TODO: headway distance
+                        interval));
                 setBlocker(cross->getFoeVehicle(laneLink));
                 break;
             }
@@ -404,7 +399,6 @@ namespace CityFlow {
         assert(getCurDrivable()->isLane());
         Segment *seg = ((Lane *)getCurDrivable())->getSegment(getSegmentIndex());
 
-
         auto result = seg->findVehicle(this);
         return result;
     }
@@ -431,7 +425,6 @@ namespace CityFlow {
         return controllerInfo.router.setRoute(anchor);
     }
 
-
     std::map<std::string, std::string> Vehicle::getInfo() const{
         std::map<std::string, std::string> info;
         info["running"] = std::to_string(isRunning());
@@ -446,7 +439,6 @@ namespace CityFlow {
             info["road"] = road->getId();
             info["intersection"] = road->getEndIntersection().getId();
         }
-        // add routing info
         std::string route;
         for (const auto &r : controllerInfo.router.getFollowingRoads()) {
             route += r->getId() + " ";
