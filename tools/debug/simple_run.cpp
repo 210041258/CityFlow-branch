@@ -1,14 +1,34 @@
 #include "engine/engine.h"
 #include "utility/optionparser.h"
 
-#include <string>
-#include <iostream>
+#include <chrono>
 #include <cstdlib>
-#include <ctime>
+#include <iostream>
+#include <stdexcept>
+#include <string>
 
 using namespace CityFlow;
 
-int main(int argc, char const *argv[]) {
+namespace {
+
+std::string getEnv(const char* name) {
+    if (const char* val = std::getenv(name)) {
+        return std::string(val);
+    }
+    return std::string();
+}
+
+// The original code did `dataDir + configFile`, which silently produced
+
+std::string joinPath(const std::string& dir, const std::string& file) {
+    if (dir.empty()) return file;
+    if (dir.back() == '/' || dir.back() == '\\') return dir + file;
+    return dir + '/' + file;
+}
+
+}
+
+int main(int argc, char const* argv[]) {
     optionparser::OptionParser parser;
 
     parser.add_option("--configFile", "-c")
@@ -31,29 +51,66 @@ int main(int argc, char const *argv[]) {
             .mode(optionparser::StorageMode::STORE_TRUE);
 
     parser.eat_arguments(argc, argv);
-    std::string configFile = parser.get_value<std::string>("configFile");
-    bool verbose = parser.get_value("verbose");
-    size_t totalStep = parser.get_value<int>("totalStep");
-    size_t threadNum = parser.get_value<int>("threadNum");
 
-    std::string dataDir(std::getenv("DATADIR"));
+    const std::string configFile = parser.get_value<std::string>("configFile");
+    const bool verbose = parser.get_value("verbose");
 
-    Engine engine(dataDir + configFile, (size_t) threadNum);
-    time_t startTime, endTime;
-    time(&startTime);
-    for (int i = 0; i < totalStep; i++) {
-        if (verbose) {
-            std::cout << i << " " << engine.getVehicleCount() << std::endl;
-        }
-        engine.nextStep();
-        //engine.getVehicleSpeed();
-        //engine.getLaneVehicles();
-        //engine.getLaneWaitingVehicleCount();
-        //engine.getVehicleDistance();
-        //engine.getCurrentTime();
+    const int totalStepRaw = parser.get_value<int>("totalStep");
+    const int threadNum    = parser.get_value<int>("threadNum");
+    if (totalStepRaw < 0) {
+        std::cerr << "error: --totalStep must be non-negative, got "
+                  << totalStepRaw << std::endl;
+        return 2;
     }
-    time(&endTime);
-    std::cout << "Total Step: " << totalStep << std::endl;
-    std::cout << "Total Time: " << (endTime - startTime) << "s" << std::endl;
+    if (threadNum < 1) {
+        std::cerr << "error: --threadNum must be >= 1, got "
+                  << threadNum << std::endl;
+        return 2;
+    }
+    const size_t totalStep = static_cast<size_t>(totalStepRaw);
+
+    const std::string dataDir = getEnv("DATADIR");
+    if (dataDir.empty()) {
+        std::cerr << "error: environment variable DATADIR is not set; cannot "
+                     "locate config file '" << configFile << "'." << std::endl;
+        return 2;
+    }
+    const std::string configPath = joinPath(dataDir, configFile);
+
+    // Decouple the C++ streams from C stdio for faster verbose output. This is
+    std::ios::sync_with_stdio(false);
+
+    try {
+        Engine engine(configPath, threadNum);
+
+        const auto startTime = std::chrono::steady_clock::now();
+        for (size_t i = 0; i < totalStep; ++i) {
+            if (verbose) {
+
+                std::cout << i << ' ' << engine.getVehicleCount() << '\n';
+            }
+            engine.nextStep();
+        }
+        const auto endTime = std::chrono::steady_clock::now();
+        const double elapsed =
+            std::chrono::duration<double>(endTime - startTime).count();
+
+        std::cout << "Total Step: " << totalStep << '\n';
+        std::cout.setf(std::ios::fixed);
+        std::cout.precision(3);
+        std::cout << "Total Time: " << elapsed << "s" << '\n';
+        if (elapsed > 0.0) {
+
+            std::cout << "Throughput:  " << (totalStep / elapsed)
+                      << " steps/s" << std::endl;
+        }
+    } catch (const std::exception& e) {
+        std::cerr << "error: " << e.what() << std::endl;
+        return 3;
+    } catch (...) {
+        std::cerr << "error: unknown exception during simulation." << std::endl;
+        return 3;
+    }
+
     return 0;
 }
