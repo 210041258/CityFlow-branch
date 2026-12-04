@@ -1,6 +1,10 @@
 set(SOURCE_FILES
     simple_run.cpp
     complex_run.cpp
+    rl_traffic_light_run.cpp
+    vehicle_control_run.cpp
+    benchmark_run.cpp
+    snapshot_run.cpp
 )
 
 foreach(SRC_PATH ${SOURCE_FILES})
