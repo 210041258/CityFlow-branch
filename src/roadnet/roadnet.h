@@ -8,49 +8,38 @@
 #include <map>
 #include <queue>
 #include <iostream>
+#include <cassert>
 
 namespace CityFlow {
     class RoadNet;
-
     class Intersection;
-
     class Road;
-
     class Lane;
-
     class LaneLink;
-
     class Vehicle;
-
     class Cross;
 
+    // ---------------------------------------------------------------------
+    // Segment
+    // ---------------------------------------------------------------------
     class Segment {
         friend Lane;
     public:
-        //Vehicle * tryChange = nullptr;
-
         Segment() = default;
 
-        Segment(size_t index, Lane *belongLane, double startPos, double endPos) : index(index), belongLane(belongLane),
-                                                                                  startPos(startPos), endPos(endPos) { }
+        Segment(size_t index, Lane *belongLane, double startPos, double endPos)
+            : index(index), belongLane(belongLane), startPos(startPos), endPos(endPos) {}
 
-        double getStartPos() const { return this->startPos; }
+        double getStartPos() const { return startPos; }
+        double getEndPos()   const { return endPos; }
+        size_t getIndex()    const { return index; }
 
-        double getEndPos() const { return this->endPos; }
+        const std::list<std::list<Vehicle *>::iterator> &getVehicles() const { return vehicles; }
+        std::list<std::list<Vehicle *>::iterator>       &getVehicles()       { return vehicles; }
 
-        size_t getIndex() const { return this->index; }
-
-        const std::list<std::list<Vehicle *>::iterator> &getVehicles() const { return this->vehicles; }
-
-        std::list<std::list<Vehicle *>::iterator> &getVehicles() { return this->vehicles; }
-
-//        std::list<Vehicle *>::iterator getPrevVehicleIter() const { return this->prev_vehicle_iter; }
-
-        std::list<Vehicle *>::iterator findVehicle(Vehicle * vehicle);
-
-        void removeVehicle(Vehicle * vehicle);
-
-        void insertVehicle(std::list<Vehicle *> ::iterator &vehicle);
+        std::list<Vehicle *>::iterator findVehicle(Vehicle *vehicle);
+        void removeVehicle(Vehicle *vehicle);
+        void insertVehicle(std::list<Vehicle *>::iterator &vehicle);
 
     private:
         size_t index = 0;
@@ -61,18 +50,18 @@ namespace CityFlow {
         std::list<Vehicle *>::iterator prev_vehicle_iter;
     };
 
+    // ---------------------------------------------------------------------
+    // Intersection
+    // ---------------------------------------------------------------------
     class Intersection {
         friend class RoadNet;
-
         friend class RoadLink;
-
         friend class Road;
-
         friend class TrafficLight;
 
     private:
         std::string id;
-        bool isVirtual;
+        bool isVirtual = false;          // defensive default
         double width = 0.0;
         Point point;
         TrafficLight trafficLight;
@@ -84,58 +73,58 @@ namespace CityFlow {
         void initCrosses();
 
     public:
-        std::string getId() const { return this->id; }
+        const std::string &getId() const { return id; }
 
         const TrafficLight &getTrafficLight() const { return trafficLight; }
+        TrafficLight       &getTrafficLight()       { return trafficLight; }
 
-        TrafficLight &getTrafficLight() { return trafficLight; }
+        const std::vector<Road *> &getRoads() const { return roads; }
+        std::vector<Road *>       &getRoads()       { return roads; }
 
-        const std::vector<Road *> &getRoads() const { return this->roads; }
+        const std::vector<RoadLink> &getRoadLinks() const { return roadLinks; }
+        std::vector<RoadLink>       &getRoadLinks()       { return roadLinks; }
 
-        std::vector<Road *> &getRoads() { return this->roads; }
+        const std::vector<Cross> &getCrosses() const { return crosses; }
+        std::vector<Cross>       &getCrosses()       { return crosses; }
 
-        const std::vector<RoadLink> &getRoadLinks() const { return this->roadLinks; }
+        bool isVirtualIntersection() const { return isVirtual; }
 
-        std::vector<RoadLink> &getRoadLinks() { return this->roadLinks; }
-
-        std::vector<Cross> &getCrosses() { return crosses; }
-
-        bool isVirtualIntersection() const { return this->isVirtual; }
-
+        const std::vector<LaneLink *> &getLaneLinks() const;   // added const overload
         const std::vector<LaneLink *> &getLaneLinks();
 
         void reset();
 
-        std::vector<Point> getOutline();
+        std::vector<Point> getOutline() const;
 
-        bool isImplicitIntersection();
+        bool isImplicitIntersection() const;
 
         const Point &getPosition() const { return point; }
     };
 
+    // ---------------------------------------------------------------------
+    // Cross
+    // ---------------------------------------------------------------------
     class Cross {
         friend class RoadNet;
-
         friend class Intersection;
 
     private:
-        LaneLink *laneLinks[2];
-        Vehicle *notifyVehicles[2];
-        double notifyDistances[2];
-        double distanceOnLane[2];
-        double leaveDistance = 0, arriveDistance = 30; // TODO
-        double ang;
-        double safeDistances[2];
+        LaneLink *laneLinks[2] = {nullptr, nullptr};   // defensive init
+        Vehicle *notifyVehicles[2] = {nullptr, nullptr};
+        double notifyDistances[2] = {0.0, 0.0};
+        double distanceOnLane[2] = {0.0, 0.0};
+        double leaveDistance = 0.0, arriveDistance = 30.0;   // TODO
+        double ang = 0.0;
+        double safeDistances[2] = {0.0, 0.0};
 
     public:
-        double getLeaveDistance() const { return leaveDistance; }
-
+        double getLeaveDistance()  const { return leaveDistance; }
         double getArriveDistance() const { return arriveDistance; }
 
         void notify(LaneLink *laneLink, Vehicle *vehicle, double notifyDistance);
 
         bool canPass(const Vehicle *vehicle, const LaneLink *laneLink,
-                     double distanceToLaneLinkStart) const; // XXX: change to LaneLink based?
+                     double distanceToLaneLinkStart) const;
 
         void clearNotify() { notifyVehicles[0] = notifyVehicles[1] = nullptr; }
 
@@ -145,159 +134,132 @@ namespace CityFlow {
         }
 
         double getDistanceByLane(const LaneLink *laneLink) const {
-            // XXX: lanelink not in cross?
             assert(laneLink == laneLinks[0] || laneLink == laneLinks[1]);
             return laneLink == laneLinks[0] ? distanceOnLane[0] : distanceOnLane[1];
         }
 
-        double getNotifyDistanceByLane(LaneLink *laneLink) const {
-            // XXX: lanelink not in cross?
+        double getNotifyDistanceByLane(const LaneLink *laneLink) const {
             assert(laneLink == laneLinks[0] || laneLink == laneLinks[1]);
             return laneLink == laneLinks[0] ? notifyDistances[0] : notifyDistances[1];
         }
 
-        double getSafeDistanceByLane(LaneLink *laneLink) {
+        double getSafeDistanceByLane(const LaneLink *laneLink) const {   // const-corrected
             assert(laneLink == laneLinks[0] || laneLink == laneLinks[1]);
             return laneLink == laneLinks[0] ? safeDistances[0] : safeDistances[1];
         }
 
-        double getAng() const {
-            return ang;
-        }
+        double getAng() const { return ang; }
 
-        LaneLink *getLaneLink(int i) const { return laneLinks[i]; }
+        LaneLink *getLaneLink(int i) const {
+            assert(i == 0 || i == 1);
+            return laneLinks[i];
+        }
 
         void reset();
     };
 
+    // ---------------------------------------------------------------------
+    // Road
+    // ---------------------------------------------------------------------
     class Road {
         friend class RoadNet;
-
         friend class Lane;
 
     private:
         std::string id;
         Intersection *startIntersection = nullptr;
-        Intersection *endIntersection = nullptr;
+        Intersection *endIntersection   = nullptr;
         std::vector<Lane> lanes;
         std::vector<Point> points;
-
         std::vector<Lane *> lanePointers;
-
         std::vector<Vehicle *> planRouteBuffer;
 
         void initLanesPoints();
 
     public:
-        std::string getId() const { return id; }
+        const std::string &getId() const { return id; }
 
-        const Intersection &getStartIntersection() const { return *(this->startIntersection); }
-
-        const Intersection &getEndIntersection() const { return *(this->endIntersection); }
+        const Intersection &getStartIntersection() const { assert(startIntersection); return *startIntersection; }
+        const Intersection &getEndIntersection()   const { assert(endIntersection);   return *endIntersection;   }
 
         const std::vector<Lane> &getLanes() const { return lanes; }
+        std::vector<Lane>       &getLanes()       { return lanes; }
 
-        std::vector<Lane> &getLanes() { return lanes; }
-
+        const std::vector<Lane *> &getLanePointers() const;
         const std::vector<Lane *> &getLanePointers();
 
         void buildSegmentationByInterval(double interval);
 
-        bool connectedToRoad(const Road * road) const;
+        bool connectedToRoad(const Road *road) const;
 
         void reset();
 
-        double getWidth() const;
-
-        double getLength() const;
-
+        double getWidth()  const;
+        double getLength() const;          // FIXED: returns lane length (not sum)
         double averageLength() const;
-
         double getAverageSpeed() const;
-
         double getAverageDuration() const;
 
-        const std::vector<Vehicle *> &getPlanRouteBuffer() const {
-            return planRouteBuffer;
-        }
+        const std::vector<Vehicle *> &getPlanRouteBuffer() const { return planRouteBuffer; }
 
-        void addPlanRouteVehicle(Vehicle *vehicle) {
-            planRouteBuffer.emplace_back(vehicle);
-        }
-
-        void clearPlanRouteBuffer() {
-            planRouteBuffer.clear();
-        }
+        void addPlanRouteVehicle(Vehicle *vehicle) { planRouteBuffer.emplace_back(vehicle); }
+        void clearPlanRouteBuffer()                { planRouteBuffer.clear(); }
     };
 
+    // ---------------------------------------------------------------------
+    // Drivable
+    // ---------------------------------------------------------------------
     class Drivable {
         friend class RoadNet;
         friend class Archive;
     public:
-        enum DrivableType {
-            LANE = 0, LANELINK = 1
-        };
+        enum DrivableType { LANE = 0, LANELINK = 1 };
 
     protected:
-        double length;
-        double width;
-        double maxSpeed;
+        double length = 0.0;
+        double width  = 0.0;
+        double maxSpeed = 0.0;
         std::list<Vehicle *> vehicles;
         std::vector<Point> points;
-        DrivableType drivableType;
+        DrivableType drivableType = LANE;
 
     public:
         virtual ~Drivable() = default;
 
         const std::list<Vehicle *> &getVehicles() const { return vehicles; }
+        std::list<Vehicle *>       &getVehicles()       { return vehicles; }
 
-        std::list<Vehicle *> &getVehicles() { return vehicles; }
-
-        double getLength() const { return length; }
-
-        double getWidth() const { return width; }
-
-        double getMaxSpeed() const { return maxSpeed; }
-
+        double getLength()    const { return length; }
+        double getWidth()     const { return width; }
+        double getMaxSpeed()  const { return maxSpeed; }
         size_t getVehicleCount() const { return vehicles.size(); }
-
         DrivableType getDrivableType() const { return drivableType; }
 
-        bool isLane() const { return drivableType == LANE; }
-
+        bool isLane()     const { return drivableType == LANE; }
         bool isLaneLink() const { return drivableType == LANELINK; }
 
-        Vehicle *getFirstVehicle() const {
-            if (!vehicles.empty()) return vehicles.front();
-            return nullptr;
-        }
-
-        Vehicle *getLastVehicle() const {
-            if (!vehicles.empty()) return vehicles.back();
-            return nullptr;
-        }
+        Vehicle *getFirstVehicle() const { return vehicles.empty() ? nullptr : vehicles.front(); }
+        Vehicle *getLastVehicle()  const { return vehicles.empty() ? nullptr : vehicles.back();  }
 
         Point getPointByDistance(double dis) const;
-
         Point getDirectionByDistance(double dis) const;
 
-        void pushVehicle(Vehicle *vehicle) {
-            vehicles.push_back(vehicle);
-        }
-
-        void popVehicle() { vehicles.pop_front(); }
+        void pushVehicle(Vehicle *vehicle) { vehicles.push_back(vehicle); }
+        void popVehicle()                  { vehicles.pop_front(); }
 
         virtual std::string getId() const = 0;
     };
 
+    // ---------------------------------------------------------------------
+    // Lane
+    // ---------------------------------------------------------------------
     class Lane : public Drivable {
-
         friend class RoadNet;
         friend class Road;
         friend class Archive;
 
     private:
-        int laneIndex;
+        int laneIndex = -1;
         std::vector<Segment> segments;
         std::vector<LaneLink *> laneLinks;
         Road *belongRoad = nullptr;
@@ -306,52 +268,44 @@ namespace CityFlow {
         struct HistoryRecord {
             int vehicleNum;
             double averageSpeed;
-            HistoryRecord(int vehicleNum, double averageSpeed) : vehicleNum(vehicleNum), averageSpeed(averageSpeed) {}
+            HistoryRecord(int n, double s) : vehicleNum(n), averageSpeed(s) {}
         };
         std::list<HistoryRecord> history;
 
-        int    historyVehicleNum = 0;
-        double historyAverageSpeed = 0;
+        int    historyVehicleNum   = 0;
+        double historyAverageSpeed = 0.0;
 
         static constexpr int historyLen = 240;
 
     public:
         Lane();
-
         Lane(double width, double maxSpeed, int laneIndex, Road *belongRoad);
 
-        std::string getId() const override{
+        std::string getId() const override {
             return belongRoad->getId() + '_' + std::to_string(getLaneIndex());
         }
 
-        Road *getBelongRoad() const { return this->belongRoad; }
+        Road *getBelongRoad() const { return belongRoad; }
 
         bool available(const Vehicle *vehicle) const;
-
         bool canEnter(const Vehicle *vehicle) const;
 
-        size_t getLaneIndex() const { return this->laneIndex; }
+        size_t getLaneIndex() const { return static_cast<size_t>(laneIndex); }
 
         Lane *getInnerLane() const {
-            return laneIndex > 0 ? &(belongRoad->lanes[laneIndex - 1]) : nullptr;
+            return laneIndex > 0 ? &belongRoad->lanes[static_cast<size_t>(laneIndex - 1)] : nullptr;
         }
 
         Lane *getOuterLane() const {
-            int lane_num = belongRoad->lanes.size();
-            return laneIndex < lane_num - 1? &(belongRoad->lanes[laneIndex + 1]) : nullptr;
+            const int lane_num = static_cast<int>(belongRoad->lanes.size());
+            return laneIndex < lane_num - 1 ? &belongRoad->lanes[static_cast<size_t>(laneIndex + 1)] : nullptr;
         }
 
-        const std::vector<LaneLink *> &getLaneLinks() const { return this->laneLinks; }
+        const std::vector<LaneLink *> &getLaneLinks() const { return laneLinks; }
+        std::vector<LaneLink *>       &getLaneLinks()       { return laneLinks; }
 
-        std::vector<LaneLink *> &getLaneLinks() { return this->laneLinks; }
-
-        Intersection *getStartIntersection() const {
-            return belongRoad->startIntersection;
-        }
-
-        Intersection *getEndIntersection() const {
-            return belongRoad->endIntersection;
-        }
+        Intersection *getStartIntersection() const { return belongRoad->startIntersection; }
+        Intersection *getEndIntersection()   const { return belongRoad->endIntersection;   }
 
         std::vector<LaneLink *> getLaneLinksToRoad(const Road *road) const;
 
@@ -359,128 +313,111 @@ namespace CityFlow {
 
         /* waiting buffer */
         const std::deque<Vehicle *> &getWaitingBuffer() const { return waitingBuffer; }
+        std::deque<Vehicle *>       &getWaitingBuffer()       { return waitingBuffer; }
 
-        std::deque<Vehicle *> &getWaitingBuffer() { return waitingBuffer; }
-
-        void pushWaitingVehicle(Vehicle *vehicle) {
-            waitingBuffer.emplace_back(vehicle);
-        }
+        void pushWaitingVehicle(Vehicle *vehicle) { waitingBuffer.emplace_back(vehicle); }
 
         /* segmentation */
         void buildSegmentation(size_t numSegs);
-
         void initSegments();
 
-        const Segment *getSegment(size_t index) const { return &segments[index]; }
-
-        Segment *getSegment(size_t index) { return &segments[index]; }
+        const Segment *getSegment(size_t index) const { return &segments.at(index); }
+        Segment       *getSegment(size_t index)       { return &segments.at(index); }
 
         const std::vector<Segment> &getSegments() const { return segments; }
+        std::vector<Segment>       &getSegments()       { return segments; }
 
-        std::vector<Segment> &getSegments() { return segments; }
+        size_t getSegmentNum() const { return segments.size(); }
 
-        size_t getSegmentNum() const{ return segments.size(); }
-
-        std::vector<Vehicle*> getVehiclesBeforeDistance(double dis, size_t segmentIndex, double deltaDis = 50);
+        std::vector<Vehicle *> getVehiclesBeforeDistance(double dis, size_t segmentIndex, double deltaDis = 50);
 
         /* history */
         void updateHistory();
+        int    getHistoryVehicleNum()     const;
+        double getHistoryAverageSpeed()   const;
 
-        int getHistoryVehicleNum() const;
-
-        double getHistoryAverageSpeed() const;
-
-
-        Vehicle* getVehicleBeforeDistance(double dis, size_t segmentIndex) const; //TODO: set a limit, not too far way
-
-        Vehicle* getVehicleAfterDistance(double dis, size_t segmentIndex) const;
-
+        Vehicle *getVehicleBeforeDistance(double dis, size_t segmentIndex) const;
+        Vehicle *getVehicleAfterDistance (double dis, size_t segmentIndex) const;
     };
 
-
-    enum RoadLinkType {
-        go_straight = 3, turn_left = 2, turn_right = 1
-    };
+    // ---------------------------------------------------------------------
+    // RoadLink
+    // ---------------------------------------------------------------------
+    enum RoadLinkType { go_straight = 3, turn_left = 2, turn_right = 1 };
 
     class RoadLink {
         friend class RoadNet;
-
         friend class LaneLink;
 
     private:
         Intersection *intersection = nullptr;
         Road *startRoad = nullptr;
-        Road *endRoad = nullptr;
-        RoadLinkType type;
+        Road *endRoad   = nullptr;
+        RoadLinkType type = go_straight;
         std::vector<LaneLink> laneLinks;
         std::vector<LaneLink *> laneLinkPointers;
-        int index;
+        int index = 0;
+
     public:
-        const std::vector<LaneLink> &getLaneLinks() const { return this->laneLinks; }
+        const std::vector<LaneLink> &getLaneLinks() const { return laneLinks; }
+        std::vector<LaneLink>       &getLaneLinks()       { return laneLinks; }
 
-        std::vector<LaneLink> &getLaneLinks() { return this->laneLinks; }
-
+        const std::vector<LaneLink *> &getLaneLinkPointers() const;
         const std::vector<LaneLink *> &getLaneLinkPointers();
 
-        Road *getStartRoad() const { return this->startRoad; }
+        Road *getStartRoad() const { return startRoad; }
+        Road *getEndRoad()   const { return endRoad;   }
 
-        Road *getEndRoad() const { return this->endRoad; }
+        bool isAvailable() const;
 
-        bool isAvailable() const {
-            return this->intersection->trafficLight.getCurrentPhase().roadLinkAvailable[this->index];
-        }
-
-        bool isTurn() const {
-            return type == turn_left || type == turn_right;
-        }
+        bool isTurn() const { return type == turn_left || type == turn_right; }
 
         void reset();
-
     };
 
+    // ---------------------------------------------------------------------
+    // LaneLink
+    // ---------------------------------------------------------------------
     class LaneLink : public Drivable {
-
         friend class RoadNet;
-
         friend class Intersection;
 
     private:
         RoadLink *roadLink = nullptr;
         Lane *startLane = nullptr;
-        Lane *endLane = nullptr;
+        Lane *endLane   = nullptr;
         std::vector<Cross *> crosses;
 
     public:
         LaneLink() {
             width = 4;
-            maxSpeed = 10000; //TODO
+            maxSpeed = 10000; // TODO
             drivableType = LANELINK;
         }
 
-        RoadLink *getRoadLink() const { return this->roadLink; }
+        RoadLink *getRoadLink() const { return roadLink; }
+        RoadLinkType getRoadLinkType() const { return roadLink->type; }
 
-        RoadLinkType getRoadLinkType() const { return this->roadLink->type; }
-
-        const std::vector<Cross *> &getCrosses() const { return this->crosses; }
-
-        std::vector<Cross *> &getCrosses() { return this->crosses; }
+        const std::vector<Cross *> &getCrosses() const { return crosses; }
+        std::vector<Cross *>       &getCrosses()       { return crosses; }
 
         Lane *getStartLane() const { return startLane; }
-
-        Lane *getEndLane() const { return endLane; }
+        Lane *getEndLane()   const { return endLane;   }
 
         bool isAvailable() const { return roadLink->isAvailable(); }
-
-        bool isTurn() const { return roadLink->isTurn(); }
+        bool isTurn()       const { return roadLink->isTurn(); }
 
         void reset();
 
         std::string getId() const override {
-            return (startLane ? startLane->getId() : "") + "_TO_" + (endLane ? endLane->getId() : "");
+            return (startLane ? startLane->getId() : "") + "_TO_"
+                 + (endLane   ? endLane->getId()   : "");
         }
     };
 
-
+    // ---------------------------------------------------------------------
+    // RoadNet
+    // ---------------------------------------------------------------------
     class RoadNet {
     private:
         std::vector<Road> roads;
@@ -492,48 +429,41 @@ namespace CityFlow {
         std::vector<Lane *> lanes;
         std::vector<LaneLink *> laneLinks;
         std::vector<Drivable *> drivables;
-        Point getPoint(const Point &p1, const Point &p2, double a);
+
+        static Point getPoint(const Point &p1, const Point &p2, double a);
 
     public:
         bool loadFromJson(std::string jsonFileName);
 
         rapidjson::Value convertToJson(rapidjson::Document::AllocatorType &allocator);
 
-        const std::vector<Road> &getRoads() const { return this->roads; }
+        const std::vector<Road> &getRoads() const { return roads; }
+        std::vector<Road>       &getRoads()       { return roads; }
 
-        std::vector<Road> &getRoads() { return this->roads; }
-
-        const std::vector<Intersection> &getIntersections() const { return this->intersections; }
-
-        std::vector<Intersection> &getIntersections() { return this->intersections; }
+        const std::vector<Intersection> &getIntersections() const { return intersections; }
+        std::vector<Intersection>       &getIntersections()       { return intersections; }
 
         Road *getRoadById(const std::string &id) const {
-            return roadMap.count(id) > 0 ? roadMap.at(id) : nullptr;
+            auto it = roadMap.find(id);
+            return it == roadMap.end() ? nullptr : it->second;
         }
 
         Intersection *getIntersectionById(const std::string &id) const {
-            return interMap.count(id) > 0 ? interMap.at(id) : nullptr;
+            auto it = interMap.find(id);
+            return it == interMap.end() ? nullptr : it->second;
         }
 
         Drivable *getDrivableById(const std::string &id) const {
-            return drivableMap.count(id) > 0 ? drivableMap.at(id) : nullptr;
+            auto it = drivableMap.find(id);
+            return it == drivableMap.end() ? nullptr : it->second;
         }
 
-        const std::vector<Lane *> &getLanes() const {
-            return lanes;
-        }
-
-        const std::vector<LaneLink *> &getLaneLinks() const {
-            return laneLinks;
-        }
-
-        const std::vector<Drivable *> &getDrivables() const {
-            return drivables;
-        }
+        const std::vector<Lane *>     &getLanes()     const { return lanes; }
+        const std::vector<LaneLink *> &getLaneLinks() const { return laneLinks; }
+        const std::vector<Drivable *> &getDrivables() const { return drivables; }
 
         void reset();
     };
 }
-
 
 #endif //CITYFLOW_ROADNET_H
