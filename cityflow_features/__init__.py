@@ -1,33 +1,18 @@
 #!/usr/bin/env python3
 """CityFlow Feature Package.
 
-This package provides traffic simulation features and operational normalization utilities.
+This package provides traffic simulation features and operational
+normalization utilities.
 
-Traffic Features:
-    SignalCharacterization: Traffic signal timing analysis
-    CongestionStateSpace: Congestion state representation
-    ObjectClosureParameters: Object interaction parameters
-    TrafficControlAlgorithm: Traffic signal control algorithms
-    V2XCommunication: Vehicle-to-everything communication
-    V2VCommunication: Vehicle-to-vehicle communication
-    LargeScaleConfig: Large-scale simulation configuration
-    MidScaleConfig: Mid-scale simulation configuration
+    1. Add the import above.
+    2. Register it in the appropriate registry.
 
-Normalization Utilities:
-    FactorSpec: Factor definition with normalization behavior
-    FactorNormalizer: Normalizes factor groups to weighted composite scores
-    PEOPLE_MANAGEMENT_FACTORS: Standard people management indicators
-    SOFTWARE_FACTORS: Standard software performance indicators
-    HARDWARE_FACTORS: Standard hardware health indicators
-    default_normalizers: Factory for standard normalizer groups
-    normalize_operational_record: Score flat mappings against standard factor groups
-
-The normalization utilities are general-purpose operational indicators that
-can be used alongside the traffic features. They do not grant permissions or
-authorize access to people, software, hardware, or CityFlow resources.
 """
 
 from __future__ import annotations
+
+from importlib.metadata import PackageNotFoundError, version
+from typing import Any
 
 from .signal_characterization import SignalCharacterization
 from .congestion_state_space import CongestionStateSpace
@@ -47,68 +32,58 @@ from .factor_normalization import (
     normalize_operational_record,
 )
 
-__version__ = "1.1.0"
+# Falls back to an explicit "unknown" marker for source-tree / uninstalled
+# runs so a stale hardcoded string can never masquerade as a real version.
 
-# Traffic simulation features
-TRAFFIC_FEATURES = [
-    "SignalCharacterization",
-    "CongestionStateSpace",
-    "ObjectClosureParameters",
-    "TrafficControlAlgorithm",
-    "V2XCommunication",
-    "V2VCommunication",
-    "LargeScaleConfig",
-    "MidScaleConfig",
-]
+try:
+    __version__: str = version(__name__)
+except PackageNotFoundError:  
+    __version__ = "0.0.0+unknown"
 
-# Operational normalization utilities
-NORMALIZATION_UTILITIES = [
-    "FactorSpec",
-    "FactorNormalizer",
-    "PEOPLE_MANAGEMENT_FACTORS",
-    "SOFTWARE_FACTORS",
-    "HARDWARE_FACTORS",
-    "default_normalizers",
-    "normalize_operational_record",
-]
 
-__all__ = TRAFFIC_FEATURES + NORMALIZATION_UTILITIES
+_TRAFFIC_REGISTRY: dict[str, Any] = {
+    "SignalCharacterization":  SignalCharacterization,
+    "CongestionStateSpace":    CongestionStateSpace,
+    "ObjectClosureParameters": ObjectClosureParameters,
+    "TrafficControlAlgorithm": TrafficControlAlgorithm,
+    "V2XCommunication":        V2XCommunication,
+    "V2VCommunication":        V2VCommunication,
+    "LargeScaleConfig":        LargeScaleConfig,
+    "MidScaleConfig":          MidScaleConfig,
+}
 
+_NORMALIZATION_REGISTRY: dict[str, Any] = {
+    "FactorSpec":                   FactorSpec,
+    "FactorNormalizer":             FactorNormalizer,
+    "PEOPLE_MANAGEMENT_FACTORS":    PEOPLE_MANAGEMENT_FACTORS,
+    "SOFTWARE_FACTORS":             SOFTWARE_FACTORS,
+    "HARDWARE_FACTORS":             HARDWARE_FACTORS,
+    "default_normalizers":          default_normalizers,
+    "normalize_operational_record": normalize_operational_record,
+}
+
+# Public constants -- all derived from the registries.
+
+TRAFFIC_FEATURES: list[str] = list(_TRAFFIC_REGISTRY)
+
+NORMALIZATION_UTILITIES: list[str] = list(_NORMALIZATION_REGISTRY)
+
+__all__: list[str] = [*TRAFFIC_FEATURES, *NORMALIZATION_UTILITIES]
 
 def get_traffic_features() -> list[type]:
-    """Return all traffic feature classes."""
-    return [
-        SignalCharacterization,
-        CongestionStateSpace,
-        ObjectClosureParameters,
-        TrafficControlAlgorithm,
-        V2XCommunication,
-        V2VCommunication,
-        LargeScaleConfig,
-        MidScaleConfig,
-    ]
+    """Return all traffic feature classes.
 
-
-def get_normalization_utilities() -> list:
-    """Return all normalization utility objects."""
-    return [
-        FactorSpec,
-        FactorNormalizer,
-        PEOPLE_MANAGEMENT_FACTORS,
-        SOFTWARE_FACTORS,
-        HARDWARE_FACTORS,
-        default_normalizers,
-        normalize_operational_record,
-    ]
-
-
-def create_default_normalizers(missing: str = "skip") -> dict[str, FactorNormalizer]:
-    """Convenience function to create default normalizer instances.
-
-    Args:
-        missing: How to handle missing factors - "skip" or "error"
-
-    Returns:
-        Dictionary with "people_management", "software", "hardware" normalizers
     """
+    return list(_TRAFFIC_REGISTRY.values())
+
+
+def get_normalization_utilities() -> list[Any]:
+    """Return all normalization utility objects.
+    """
+    return list(_NORMALIZATION_REGISTRY.values())
+
+
+def create_default_normalizers(
+    missing: str = "skip",
+) -> dict[str, FactorNormalizer]:
     return default_normalizers(missing=missing)
