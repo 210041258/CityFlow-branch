@@ -1,13 +1,26 @@
-from __future__ import division, print_function
 import sys
 import argparse
 import json
 import math
-import numpy as np
+import copy
 
 parser = argparse.ArgumentParser(description='Generate roadnet JSON from a grid\
             network JSON file.')
 parser.add_argument('--config', dest='config', help='grid config file', type=str)
+parser.add_argument('--channel-mode', dest='channel_mode', action='store_true',
+                    help='encode each roadLink movement as a single compact '
+                         'channel (one representative path + lane-index lists) '
+                         'instead of N*M per-lane laneLinks each carrying its '
+                         'own spline points. Consumed by the CityFlow fork at '
+                         'commit 39c8ad8; not loadable by stock CityFlow.')
+parser.add_argument('--expand-channels', dest='expand_channels', action='store_true',
+                    help='only meaningful with --channel-mode: after generating '
+                         'the channel-encoded network, also write a second file '
+                         '(<out> with .lanes.json suffix) in the stock-CityFlow '
+                         'per-lane laneLinks form, expanded from the channels. '
+                         'Useful for interoperability with unmodified CityFlow.')
+parser.add_argument('--out', dest='out', help='output roadnet JSON path',
+                    type=str, default=None)
 
 dx = [1, 0, -1, 0]
 dy = [0, 1, 0, -1]
@@ -40,7 +53,6 @@ def getRoadUnitVector(road):
     dx = endPoint["x"] - startPoint["x"]
     dy = endPoint["y"] - startPoint["y"]
     length = math.sqrt(dx * dx + dy * dy)
-    # print(length, dx, dy)
     return dx / length, dy / length
 
 def getOutPoint(road, width, laneIndex):
@@ -83,24 +95,20 @@ def getInTurnPoints(road, lim, laneIndex, width):
     return [pointToDict(x - dx * lim, y - dy * lim),
             pointToDict(x, y),]
 
-# Hermite Spline
 def findPath(roada, lanea, roadb, laneb, width, midPoint=10):
-    # def scale(k, p):
-    #     return p.scale(k, k)
+
 
     dxa, dya = getRoadUnitVector(roada)
     dxb, dyb = getRoadUnitVector(roadb)
     pxa, pya = getOutPoint(roada, width, lanea)
     pxb, pyb = getInPoint(roadb, width, laneb)
 
-    # pa = Point(pxa, pya)
-    # pb = Point(pxb, pyb)
+
     dxa = dxa * width
     dya = dya * width
     dxb = dxb * width
     dyb = dyb * width
-    # da = scale(width, Point(dxa, dya))
-    # db = scale(width, Point(dxb, dyb))
+
 
     path = []
     for i in range(midPoint + 1):
@@ -125,13 +133,7 @@ def findPath(roada, lanea, roadb, laneb, width, midPoint=10):
         y4 = k4 * dyb
 
         path.append([x1 + x2 + x3 + x4, y1 + y2 + y3 + y4])
-        # path.append((scale(2 * t3 - 3 * t2 + 1, pa) +
-        #             scale(t3 - 2 * t2 + t, da) +
-        #             scale(-2 * t3 + 3 * t2, pb) +
-        #             scale(t3 - t2, db)).evalf())
-    # path.append(pb)
 
-    # print(path)
 
     return list(map(pointToDict3, path))
 
@@ -158,16 +160,75 @@ def decideType(roada, roadb):
 
 def checkIntersection(interseciontName, isTruelyInside):
     return interseciontName
-    # _, i, j = interseciontName.split('_')
-    # i, j = int(i), int(j)
-    # if isTruelyInside(i, j):
-    #     return interseciontName
-    # else:
-    #     return None
+
+def _valid_source_lanes(rtype, road, isLeftLane, isStraightLane, isRightLane):
+    """Lane indices on `road` that are valid as a source for movement `rtype`."""
+    out = []
+    for c in range(len(road["lanes"])):
+        if rtype == "turn_left" and not isLeftLane(c):
+            continue
+        if rtype == "go_straight" and not isStraightLane(c):
+            continue
+        if rtype == "turn_right" and not isRightLane(c):
+            continue
+        out.append(c)
+    return out
+
+def _build_road_link(roada, roadb, width, midPoints, channelMode,
+                     isLeftLane, isStraightLane, isRightLane):
+    """Build a single roadLink dict from roada -> roadb.
+
+    Returns (roadLink, has_connectivity) where has_connectivity is False
+    when no source/dest lane qualifies (so the caller skips it), matching
+    the legacy `if roadLink["laneLinks"]:` guard.
+
+    - channelMode=False: emits `laneLinks` with one full Hermite path per
+      (startLane, endLane) pair -- identical to the original behaviour.
+    - channelMode=True:  emits `channels` with ONE representative Hermite
+      path (median source -> median dest lane) plus the lane-index lists,
+      collapsing the N*M per-lane splines to a single geometry.
+    """
+    rtype = decideType(roada, roadb)
+    roadLink = {
+        "type": rtype,
+        "startRoad": roada["id"],
+        "endRoad": roadb["id"],
+        "direction": roada["direction"],
+    }
+    validStart = _valid_source_lanes(rtype, roada,
+                                     isLeftLane, isStraightLane, isRightLane)
+    validEnd = list(range(len(roadb["lanes"])))
+    if not validStart or not validEnd:
+        return roadLink, False
+
+    if channelMode:
+        rep_c = validStart[len(validStart) // 2]
+        rep_d = validEnd[len(validEnd) // 2]
+        roadLink["channels"] = [{
+            "startLaneIndices": validStart,
+            "endLaneIndices": validEnd,
+            "representative": {
+                "startLaneIndex": rep_c,
+                "endLaneIndex": rep_d,
+            },
+            "points": findPath(roada, rep_c, roadb, rep_d, width, midPoints),
+        }]
+    else:
+        laneLinks = []
+        for c in validStart:
+            for d in validEnd:
+                laneLinks.append({
+                    "startLaneIndex": c,
+                    "endLaneIndex": d,
+                    "points": findPath(roada, c, roadb, d, width, midPoints),
+                })
+        roadLink["laneLinks"] = laneLinks
+    return roadLink, True
 
 def gridToRoadnet(rowNumber, columnNumber, rowDistances, columnDistances, outRowDistance, outColumnDistance,
                   intersectionWidths, laneWidth=4, laneMaxSpeed=20,
-                  numLeftLanes=1, numStraightLanes=1, numRightLanes=1, tlPlan=False, midPoints=10):
+                  numLeftLanes=1, numStraightLanes=1, numRightLanes=1, tlPlan=False, midPoints=10,
+                  channelMode=False):
 
     rowNumber += 2
     columnNumber += 2
@@ -264,7 +325,7 @@ def gridToRoadnet(rowNumber, columnNumber, rowDistances, columnDistances, outRow
                 },
                 "virtual": not isTruelyInside(i, j)
             }
-            
+
             roadLinks = intersection["roadLinks"]
             roadLinkIndices = intersection["trafficLight"]["roadLinkIndices"]
 
@@ -282,33 +343,16 @@ def gridToRoadnet(rowNumber, columnNumber, rowDistances, columnDistances, outRow
                     try:
                         roada = inRoads[a]
                         roadb = outRoads[b]
-                        roadLink = {
-                            "type": decideType(roada, roadb),
-                            "startRoad": roada["id"],
-                            "endRoad": roadb["id"],
-                            "direction": roada["direction"],
-                            "laneLinks": []
-                        }
-                        for c in range(len(roada["lanes"])):
-                            if roadLink["type"] == "turn_left" and not isLeftLane(c):
-                                continue
-                            if roadLink["type"] == "go_straight" and not isStraightLane(c):
-                                continue
-                            if roadLink["type"] == "turn_right" and not isRightLane(c):
-                                continue
-                            for d in range(len(roadb["lanes"])):
-                                path = {
-                                    "startLaneIndex": c,
-                                    "endLaneIndex": d,
-                                    "points": findPath(roada, c, roadb, d, width, midPoints)
-                                }
-                                roadLink["laneLinks"].append(path)
-                        if roadLink["laneLinks"]:
+                        roadLink, ok = _build_road_link(
+                            roada, roadb, width, midPoints, channelMode,
+                            isLeftLane, isStraightLane, isRightLane,
+                        )
+                        if ok:
                             roadLinkIndices.append(len(roadLinks))
                             roadLinks.append(roadLink)
                     except ValueError:
                         pass
-            
+
             leftLaneLinks = set(filter(lambda x: roadLinks[x]["type"] == "turn_left", roadLinkIndices))
             rightLaneLinks = set(filter(lambda x: roadLinks[x]["type"] == "turn_right", roadLinkIndices))
             straightLaneLinks = set(filter(lambda x: roadLinks[x]["type"] == "go_straight", roadLinkIndices))
@@ -316,7 +360,7 @@ def gridToRoadnet(rowNumber, columnNumber, rowDistances, columnDistances, outRow
             NSLaneLinks = set(filter(lambda x: roadLinks[x]["direction"] == 1, roadLinkIndices))
             EWLaneLinks = set(filter(lambda x: roadLinks[x]["direction"] == 2, roadLinkIndices))
             SNLaneLinks = set(filter(lambda x: roadLinks[x]["direction"] == 3, roadLinkIndices))
-            
+
             tlPhases = intersection["trafficLight"]["lightphases"]
             if not tlPlan:
                 tlPhases.append({
@@ -421,8 +465,62 @@ def gridToRoadnet(rowNumber, columnNumber, rowDistances, columnDistances, outRow
         "roads": final_roads
     }
 
+
+def expand_channels_to_lanelinks(roadnet):
+    """Convert a channel-encoded roadnet back to the stock-CityFlow
+    per-lane ``laneLinks`` form.
+
+    Each roadLink's ``channels[*].points`` is reused as the geometry for
+    every (startLane, endLane) pair the channel lists -- an approximation
+    that drops the per-lane lateral offset of the original Hermite
+    splines but preserves full lane connectivity (and the exact
+    start/end lane-index sets).  The traffic-light phase indexing is
+    untouched because it references roadLinks, not laneLinks.
+
+    Operates on a deep copy and returns the converted network; the input
+    is not mutated.  RoadLinks that already use ``laneLinks`` are passed
+    through unchanged.
+    """
+    net = copy.deepcopy(roadnet)
+    for inter in net.get("intersections", []):
+        for rl in inter.get("roadLinks", []):
+            channels = rl.pop("channels", None)
+            if channels is None:
+                continue
+            lane_links = []
+            for ch in channels:
+                starts = ch.get("startLaneIndices", [])
+                ends = ch.get("endLaneIndices", [])
+                pts = ch.get("points", [])
+                for s in starts:
+                    for e in ends:
+                        lane_links.append({
+                            "startLaneIndex": s,
+                            "endLaneIndex": e,
+                            "points": pts,
+                        })
+            rl["laneLinks"] = lane_links
+    return net
+
+
 if __name__ == "__main__":
     args = parser.parse_args()
     path = '../data/roadnet/'
-    grid_config = json.load(open(path + args.config if args.config is not None else path + 'grid66.json'))
-    json.dump(gridToRoadnet(**grid_config), open(path + "roadnet66.json", "w"), indent=2)
+    config_name = args.config if args.config is not None else 'grid66.json'
+    grid_config = json.load(open(path + config_name))
+    channel_mode = args.channel_mode or bool(grid_config.get("channelMode", False))
+    grid_config["channelMode"] = channel_mode
+    out_path = args.out if args.out is not None else path + "roadnet66.json"
+    roadnet = gridToRoadnet(**grid_config)
+    json.dump(roadnet, open(out_path, "w"), indent=2)
+
+    if channel_mode and args.expand_channels:
+        lanes_path = out_path
+        if lanes_path.endswith(".json"):
+            lanes_path = lanes_path[:-5]
+        lanes_path += ".lanes.json"
+        json.dump(expand_channels_to_lanelinks(roadnet), open(lanes_path, "w"), indent=2)
+        print("Wrote channel-encoded roadnet -> %s" % out_path)
+        print("Wrote expanded per-lane roadnet -> %s" % lanes_path)
+    else:
+        print("Wrote roadnet -> %s (channelMode=%s)" % (out_path, channel_mode))
