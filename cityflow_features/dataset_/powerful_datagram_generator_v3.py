@@ -7,6 +7,7 @@ import csv
 import hashlib
 import json
 import math
+import os
 import secrets
 from collections import deque
 from dataclasses import dataclass, field
@@ -690,7 +691,11 @@ class DatagramGenerator:
         return queues, round(total_queue, 2), spill, queue_var
 
     def _compute_throughput(self, attack_injected: bool) -> float:
-        base = (60 + 20 * self.rng.random()) * (self.num_intersections / 30.0)
+        scale = self.num_intersections / 30.0
+        base = (
+            30.0 * self.throughput_per_intersection
+            + 10.0 * self.throughput_per_intersection * self.rng.random()
+        ) * scale
         penalty = base * 0.5 * (1 if attack_injected else 0)
         return round(base - penalty, 2)
 
@@ -746,8 +751,13 @@ class DatagramGenerator:
             else:
                 nonce = _hex(6)
             nonce_reuse = nonce in self.state.seen_nonces
-            self.state.seen_nonces.add(nonce)
+            evicted_nonce = None
+            if len(self.state.recent_nonces) == self.state.recent_nonces.maxlen:
+                evicted_nonce = self.state.recent_nonces[0]
             self.state.recent_nonces.append(nonce)
+            self.state.seen_nonces.add(nonce)
+            if evicted_nonce is not None and evicted_nonce not in self.state.recent_nonces:
+                self.state.seen_nonces.discard(evicted_nonce)
 
             seq = self.state.expected_seq
             if attack_injected and atype in ("replay_burst", "wormhole") \
@@ -861,7 +871,9 @@ class DatagramGenerator:
             if self.use_dqn and dqn_result.get("actions") is not None:
                 action = json.dumps([int(a) for a in dqn_result["actions"]])
             else:
-                action = "[0] * 30" if not ids_alert else "[1] + [0] * 29"
+                action = json.dumps(([1] if ids_alert else 0,) + tuple(
+                    0 for _ in range(max(0, n_int - 1))
+                ))
 
             dq_flags = 0
             if nonce_reuse:         dq_flags |= 1
@@ -936,7 +948,7 @@ class DatagramGenerator:
                 "Signature_Valid": sig_valid,
                 "Attack_Index": i if attack_injected else 0,
                 "Attack_Campaign_ID": cid, "Attack_Type": atype,
-                "Attack_Target_RSU": self.rng.randint(-1, n_int) if attack_injected else -1,
+                "Attack_Target_RSU": self.rng.randint(0, n_int - 1) if attack_injected else -1,
                 "Attack_Step_In_Campaign": atk_step,
                 "Attack_Escalation_Level": round(min(1.0, atk_step / 20.0), 3),
                 "Attack_Injected": attack_injected,
@@ -944,7 +956,7 @@ class DatagramGenerator:
                 "IDS_Alert_Level": ids_alert, "IDS_Reason": ids_reason,
                 "Intrusion_Detected": intrusion,
                 "Protocol": self.rng.choice(PROTOCOLS),
-                "RSU_ID": self.rng.randint(0, n_int),
+                "RSU_ID": self.rng.randint(0, n_int - 1),
                 "Channel_Load": chan_load,
                 "Packet_Error_Prob": packet_err,
                 "Retransmissions": retrans,
@@ -1119,6 +1131,8 @@ def compute_summary(rows: list[dict[str, Any]], filename: str = "") -> dict[str,
 # 8) Export
 # ============================================================
 def export_csv(rows, path: str) -> None:
+    if not rows:
+        raise ValueError("cannot export CSV: no rows generated")
     if pd is None:
         with open(path, "w", newline="", encoding="utf-8") as f:
             w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
@@ -1143,11 +1157,26 @@ def export_jsonl(rows, path: str) -> None:
 
 
 def export_npz(rows, path: str) -> None:
-    arr = np.array([
-        [float(v) if isinstance(v, (int, float)) else 0.0 for v in r.values()]
+    if not rows:
+        print("  [skip] npz: no rows"); return
+    numeric_arr = np.array([
+        [float(v) if isinstance(v, (int, float)) and not isinstance(v, bool)
+         else 0.0 for v in r.values()]
         for r in rows
     ])
-    np.savez_compressed(path, data=arr)
+    payload: dict[str, np.ndarray] = {"data": numeric_arr}
+    for key in rows[0]:
+        values = [r.get(key) for r in rows]
+        if all(isinstance(v, (bool, np.bool_)) for v in values):
+            payload[key] = np.asarray(values, dtype=np.bool_)
+        elif all(isinstance(v, (int, float, np.integer, np.floating))
+                 and not isinstance(v, (bool, np.bool_)) for v in values):
+            payload[key] = np.asarray(values)
+        else:
+            payload[key] = np.asarray(
+                ["" if v is None else str(v) for v in values]
+            )
+    np.savez_compressed(path, **payload)
 
 
 def export_schema(rows, path: str) -> None:
@@ -1182,12 +1211,35 @@ def main() -> None:
     ap.add_argument("--dqn-threads", type=int, default=4,
                     help="(deprecated; physics is vectorised)")
     ap.add_argument("--num-intersections", type=int, default=30)
+    ap.add_argument("--total-queue-per-intersection", type=float, default=15.0)
+    ap.add_argument("--throughput-per-intersection", type=float, default=2.0)
     args = ap.parse_args()
 
     cfg = dict(PRESETS[args.preset])
     if args.n is not None:            cfg["n"] = args.n
     if args.attack_rate is not None:  cfg["attack_rate"] = args.attack_rate
     if args.seed is not None:         cfg["seed"] = args.seed
+    cfg["num_intersections"] = args.num_intersections
+    cfg["total_queue_per_intersection"] = args.total_queue_per_intersection
+    cfg["throughput_per_intersection"] = args.throughput_per_intersection
+
+    if cfg["n"] <= 0:
+        ap.error("--n must be greater than 0")
+    if not 0.0 <= cfg["attack_rate"] <= 1.0:
+        ap.error("--attack-rate must be between 0 and 1")
+    if args.num_intersections <= 0:
+        ap.error("--num-intersections must be greater than 0")
+    if args.total_queue_per_intersection < 0:
+        ap.error("--total-queue-per-intersection must be non-negative")
+    if args.throughput_per_intersection < 0:
+        ap.error("--throughput-per-intersection must be non-negative")
+
+    supported_targets = {"csv", "parquet", "jsonl", "npz", "schema"}
+    requested_targets = [t.strip() for t in args.export.split(",") if t.strip()]
+    unknown_targets = set(requested_targets) - supported_targets
+    if unknown_targets:
+        ap.error("--export contains unsupported format(s): " + ", ".join(sorted(unknown_targets)))
+    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
 
     print(f"Generating {cfg['n']} datagrams -> {args.out}.csv")
     if args.stream:
@@ -1200,42 +1252,63 @@ def main() -> None:
         dt=cfg["dt"], log_interval=args.log_interval, stream=args.stream,
         use_dqn=args.dqn, dqn_threads=args.dqn_threads,
         num_intersections=args.num_intersections,
+        total_queue_per_intersection=args.total_queue_per_intersection,
+        throughput_per_intersection=args.throughput_per_intersection,
     )
 
     targets = (["csv", "parquet", "jsonl", "npz", "schema"]
                if args.export == "all" else args.export.split(","))
 
     accumulator = SummaryAccumulator()
-    streamed_rows: list[dict[str, Any]] = []       # only if non-csv targets need it
-    need_rows = any(t != "csv" for t in targets) or not args.stream
+    streamed_rows: list[dict[str, Any]] = []
+    need_rows = not args.stream or "parquet" in targets or "npz" in targets
 
     first = True
     csv_fh = None
+    jsonl_fh = None
+    first_row: Optional[dict[str, Any]] = None
     if args.stream and "csv" in targets:
         csv_fh = open(f"{args.out}.csv", "w", newline="", encoding="utf-8")
         csv_writer = None
+    if args.stream and "jsonl" in targets:
+        jsonl_fh = open(f"{args.out}.jsonl", "w", encoding="utf-8")
 
     try:
         for row in gen.generate():
             accumulator.feed(row)
+            if first_row is None:
+                first_row = row
             if csv_fh is not None:
                 if first:
                     csv_writer = csv.DictWriter(csv_fh, fieldnames=list(row.keys()))
                     csv_writer.writeheader()
                     first = False
                 csv_writer.writerow(row)
+            if jsonl_fh is not None:
+                jsonl_fh.write(json.dumps(row, ensure_ascii=False) + "\n")
             if need_rows:
                 streamed_rows.append(row)
     finally:
         if csv_fh is not None:
             csv_fh.close()
             print(f"  CSV -> {args.out}.csv")
+        if jsonl_fh is not None:
+            jsonl_fh.close()
+            print(f"  JSONL -> {args.out}.jsonl")
 
     rows = streamed_rows if need_rows else []
-    if "parquet" in targets and rows: export_parquet(rows, f"{args.out}.parquet")
-    if "jsonl"   in targets and rows: export_jsonl(rows, f"{args.out}.jsonl")
-    if "npz"     in targets and rows: export_npz(rows, f"{args.out}.npz")
-    if "schema"  in targets and rows: export_schema(rows, f"{args.out}.schema.json")
+    if not args.stream and "csv" in targets and rows:
+        export_csv(rows, f"{args.out}.csv")
+        print(f"  CSV -> {args.out}.csv")
+    if "parquet" in targets and rows:
+        export_parquet(rows, f"{args.out}.parquet")
+    if "jsonl" in targets and not args.stream and rows:
+        export_jsonl(rows, f"{args.out}.jsonl")
+    if "npz" in targets and rows:
+        export_npz(rows, f"{args.out}.npz")
+    if "schema" in targets:
+        export_schema(rows if rows else ([first_row] if first_row is not None else []),
+                      f"{args.out}.schema.json")
 
     summary = accumulator.result(filename=f"{args.out}.csv")
     summary["Config hash"] = config_hash(cfg)
