@@ -3,8 +3,7 @@
 V2V Communication Module + Driver (merged, v3)
 
 CLI usage:
-    # exact target
-    python v2v_communication.py --total-comms 691211 --seed 1337
+    python v2v_communication.py --total-comms 469100211 --seed 214 --progress-every 990000 --out v5.json 
 
 What's new in v3 vs v2:
   * single-file merge (module + driver in one place)
