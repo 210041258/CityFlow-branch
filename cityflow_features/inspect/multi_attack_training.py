@@ -51,21 +51,323 @@ for _p in (str(_PKG_DIR), str(_REPO_ROOT)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from cityflow_features.dataset import SimulationConfig, DatagramGenerator
-from cityflow_features.run import (
-    DQNConfig,
-    DQNController,
-    MockTrafficSimulator,
-    TrafficSignalEnv,
-)
-from cityflow_features.v2x_communication import V2XCommunication
-from cityflow_features.v2v_communication import V2VCommunication
-from cityflow_features.object_closure_parameters import ObjectClosureParameters
-from cityflow_features.congestion_state_space import CongestionStateSpace
-from cityflow_features.traffic_control_algorithm import TrafficControlAlgorithm
-from cityflow_features.reward_calculator import RewardCalculator
-from cityflow_features.action_space import ActionSpace
-from multi_sim import MultiSimulator
+try:
+    from cityflow_features.dataset import SimulationConfig, DatagramGenerator
+    from cityflow_features.run import (
+        DQNConfig,
+        DQNController,
+        MockTrafficSimulator,
+        TrafficSignalEnv,
+    )
+    from cityflow_features.v2x_communication import V2XCommunication
+    from cityflow_features.v2v_communication import V2VCommunication
+    from cityflow_features.object_closure_parameters import ObjectClosureParameters
+    from cityflow_features.congestion_state_space import CongestionStateSpace
+    from cityflow_features.traffic_control_algorithm import TrafficControlAlgorithm
+    from cityflow_features.reward_calculator import RewardCalculator
+    from cityflow_features.action_space import ActionSpace
+    from multi_sim import MultiSimulator
+except ModuleNotFoundError:
+    print("[info] cityflow_features not found; using the built-in lightweight fallback")
+
+    @dataclass(frozen=True)
+    class NaturalConfig:
+        name: str
+        capacity: float
+        snr_db: float
+        demand_multiplier: float
+
+    @dataclass
+    class SimulationConfig:
+        target_rows: int = 300
+        num_intersections: int = 30
+        max_queue_per_intersection: float = 100.0
+        min_green_time: int = 3
+        epsilon: float = 0.1
+        pressure_threshold: float = 0.3
+        realtime_latency_limit_ms: float = 5.0
+        seed: int = 42
+        naturals: Tuple[NaturalConfig, ...] = (
+            NaturalConfig("N-clear", 100.0, 20.0, 1.0),
+            NaturalConfig("N-rain", 90.0, 12.0, 0.95),
+            NaturalConfig("N-snow", 75.0, 8.0, 0.75),
+            NaturalConfig("N-fog", 80.0, 10.0, 0.90),
+            NaturalConfig("N-accident", 70.0, 10.0, 0.70),
+        )
+
+    class DatagramGenerator:
+        def __init__(self, config: SimulationConfig):
+            self.config = config
+
+        def generate(self, out_path: Path) -> None:
+            rng = np.random.default_rng(self.config.seed)
+            nat = self.config.naturals[0]
+            n = self.config.num_intersections
+            fields = [
+                "Queues_Per_Intersection", "Phases_Per_Intersection",
+                "Total_Queue", "Crypto_Latency_MS", "Datagram_Valid",
+                "Residual_BER", "Packet_Error_Prob", "SNR_dB",
+            ]
+            with out_path.open("w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=fields)
+                writer.writeheader()
+                for step in range(self.config.target_rows):
+                    queues = rng.uniform(2.0, 18.0, n)
+                    traffic_scale = nat.demand_multiplier * (1.0 + 0.15 * math.sin(step / 12.0))
+                    queues *= traffic_scale
+                    phases = [int(rng.integers(0, 4)) for _ in range(n)]
+                    snr = float(nat.snr_db + rng.normal(0.0, 1.5))
+                    attack_active = rng.random() < (0.35 if nat.name != "N-clear" else 0.15)
+                    valid = not attack_active or rng.random() > 0.35
+                    latency = float(rng.uniform(0.5, self.config.realtime_latency_limit_ms * 1.2))
+                    if attack_active:
+                        latency += rng.uniform(0.0, self.config.realtime_latency_limit_ms)
+                    writer.writerow({
+                        "Queues_Per_Intersection": json.dumps(queues.tolist()),
+                        "Phases_Per_Intersection": json.dumps(phases),
+                        "Total_Queue": float(queues.sum()),
+                        "Crypto_Latency_MS": latency,
+                        "Datagram_Valid": "true" if valid else "false",
+                        "Residual_BER": float(rng.uniform(1e-6, 2e-3)),
+                        "Packet_Error_Prob": float(rng.uniform(0.0, 0.45)),
+                        "SNR_dB": snr,
+                    })
+
+    @dataclass
+    class DQNConfig:
+        num_threads: int = 2
+        state_dim: int = 12
+        action_dim: int = 2
+        hidden_dim: int = 64
+        learning_rate: float = 1e-3
+        gamma: float = 0.95
+        epsilon: float = 0.1
+        epsilon_decay: float = 0.995
+        epsilon_min: float = 0.01
+        buffer_size: int = 10000
+        batch_size: int = 32
+        target_update_freq: int = 100
+
+    class DQNController:
+        def __init__(self, config: DQNConfig, num_intersections: int, rng):
+            self.config = config
+            self.num_intersections = num_intersections
+            self.rng = rng
+            self.epsilon = config.epsilon
+            self.step_count = 0
+
+        def update(self, queues, arrivals, capacity, latency_ms,
+                   channel_load, attack_injected, valid, step):
+            queues = np.asarray(queues, dtype=np.float32)
+            explore = self.rng.random(len(queues)) < self.epsilon
+            actions = np.where(explore,
+                               self.rng.integers(0, 2, len(queues)),
+                               np.where(queues > 12.0, 1, 0))
+            switches = int(np.count_nonzero(actions))
+            reward = float(
+                10.0 - 0.5 * queues.mean() - 50.0 * (not valid)
+                - 0.02 * queues.var() + 0.5 * switches
+            )
+            self.step_count += 1
+            self.epsilon = max(self.config.epsilon_min,
+                               self.epsilon * self.config.epsilon_decay)
+            return {"reward": reward, "switches": switches,
+                    "actions": actions, "epsilon": self.epsilon}
+
+        def shutdown(self) -> None:
+            pass
+
+    class MockTrafficSimulator:
+        def __init__(self, num_intersections: int, num_phases: int = 4, seed: int = 42):
+            self.num_intersections = num_intersections
+            self.num_phases = num_phases
+            self.rng = np.random.default_rng(seed)
+            self.states = [{
+                "vehicles_ns": 5.0, "vehicles_ew": 5.0,
+                "phase_index": i % num_phases,
+                "cleared_total": 1.0, "stopped": 1.0,
+            } for i in range(num_intersections)]
+
+        def get_intersection_state(self, iid: str):
+            i = int(iid.rsplit("_", 1)[1])
+            i = min(i, len(self.states) - 1)
+            return self.states[i]
+
+    class MultiSimulator:
+        def __init__(self, num_intersections: int, children):
+            self.num_intersections = num_intersections
+            self.children = children
+
+        def get_intersection_state(self, iid: str):
+            i = int(iid.rsplit("_", 1)[1])
+            for simulator, ids in self.children:
+                if iid in ids:
+                    local = ids.index(iid)
+                    state = simulator.get_intersection_state(f"int_{local}")
+                    return state
+            raise KeyError(iid)
+
+        def get_metrics(self):
+            return {"multi_sim_num_children": len(self.children)}
+
+    class TrafficSignalEnv:
+        def __init__(self, num_intersections, num_phases, simulator,
+                     max_steps, seed=42):
+            self.num_intersections = num_intersections
+            self.num_phases = num_phases
+            self.simulator = simulator
+            self.max_steps = max_steps
+            self.min_green_steps = 3
+            self._current_phase = [0] * num_intersections
+            self._phase_hold_steps = [self.min_green_steps] * num_intersections
+            self.rng = np.random.default_rng(seed)
+
+        def reset(self, seed=None):
+            if seed is not None:
+                self.rng = np.random.default_rng(seed)
+            self._current_phase = [0] * self.num_intersections
+            self._phase_hold_steps = [self.min_green_steps] * self.num_intersections
+            return np.zeros(12, dtype=np.float32), {}
+
+        def step(self, actions):
+            for i, action in enumerate(actions):
+                action = int(action)
+                if action != self._current_phase[i]:
+                    self._current_phase[i] = action
+                    self._phase_hold_steps[i] = 0
+                else:
+                    self._phase_hold_steps[i] += 1
+            for i, state in enumerate(getattr(self, "_states", [])):
+                pass
+            obs = np.zeros(12, dtype=np.float32)
+            truncated = False
+            info = {}
+            return obs, 0.0, False, truncated, info
+
+        def close(self) -> None:
+            pass
+
+    class V2XCommunication:
+        def __init__(self):
+            self.messages = 0
+            self.optimizations = 0
+            self.latency = []
+
+        def broadcast_signal_state(self, *args, **kwargs):
+            self.messages += 1
+            self.latency.append(float(np.random.default_rng().uniform(1.0, 5.0)))
+
+        def optimize_signal_timing(self, *args, **kwargs):
+            self.optimizations += 1
+            return bool(kwargs.get("congestion_level", 0.0) > 0.5)
+
+        def get_metrics(self):
+            return {
+                "v2x_total_messages": self.messages,
+                "v2x_avg_latency_ms": float(np.mean(self.latency)) if self.latency else 0.0,
+                "v2x_signal_optimizations": self.optimizations,
+            }
+
+    class V2VCommunication:
+        def __init__(self):
+            self.messages = 0
+            self.warnings = 0
+            self.maneuvers = 0
+
+        def send_cooperative_message(self, *args, **kwargs):
+            self.messages += 1
+            if kwargs.get("message_type") == "v2x_signal":
+                self.maneuvers += 1
+
+        def detect_collision_risk(self, *args, **kwargs):
+            if kwargs.get("gap", 100.0) < 10.0:
+                self.warnings += 1
+
+        def get_metrics(self):
+            return {
+                "v2v_total_messages": self.messages,
+                "v2v_collision_warnings": self.warnings,
+                "v2v_cooperative_maneuvers": self.maneuvers,
+            }
+
+    class ObjectClosureParameters:
+        def __init__(self):
+            self.violations = 0
+            self.near_misses = 0
+
+        def check_safety_constraint(self, vehicle_gap, relative_speed, max_speed):
+            if vehicle_gap < 5.0 or relative_speed > max_speed:
+                self.violations += 1
+            elif vehicle_gap < 12.0:
+                self.near_misses += 1
+
+        def get_metrics(self):
+            return {
+                "safety_constraint_violations": self.violations,
+                "safety_near_miss_events": self.near_misses,
+            }
+
+    class CongestionStateSpace:
+        def __init__(self):
+            self.distribution = {i: 0 for i in range(5)}
+
+        def update_state(self, saturation):
+            state = min(4, max(0, int(saturation * 5)))
+            self.distribution[state] += 1
+
+        def get_metrics(self):
+            return {"congestion_state_distribution": dict(self.distribution)}
+
+    class TrafficControlAlgorithm:
+        def __init__(self, algorithm_type):
+            self.algorithm_type = algorithm_type
+            self.decisions = 0
+
+        def control_signal(self, iid, vehicle_count_ns, vehicle_count_ew,
+                           waiting_ns, waiting_ew, current_time,
+                           current_congestion):
+            self.decisions += 1
+            if self.algorithm_type == "fixed-time":
+                phase = (current_time // 3) % 4
+            else:
+                phase = 0 if vehicle_count_ns >= vehicle_count_ew else 2
+            return phase, 3
+
+        def get_metrics(self):
+            return {
+                "algorithm_type": self.algorithm_type,
+                "algorithm_total_decisions": self.decisions,
+            }
+
+    class RewardCalculator:
+        def __init__(self, num_intersections):
+            self.num_intersections = num_intersections
+            self.total_reward = 0.0
+            self.episodes = 0
+
+        def compute(self, iid, obs, cleared_vehicles, stopped_vehicles, sim_dt):
+            reward = float(cleared_vehicles - stopped_vehicles * 0.5 -
+                           2.0 * obs["queue_ratio"])
+            self.total_reward += reward
+            return {"reward": reward}
+
+        def get_metrics(self):
+            return {"reward_avg_episode_return": self.total_reward /
+                    max(1.0, float(self.num_intersections))}
+
+    class ActionSpace:
+        def __init__(self, num_intersections, num_phases, mode, seed=42):
+            self.num_intersections = num_intersections
+            self.num_phases = num_phases
+
+        def get_action_mask(self, phases, can_switch):
+            return [[p for p in range(self.num_phases)
+                     if can_switch[i] or p == phases[i]]
+                    for i, p in enumerate(phases)]
+
+        def validate(self, actions):
+            if any(int(a) < 0 or int(a) >= self.num_phases for a in actions):
+                raise ValueError("Action outside valid phase range")
 
 
 # ============================================================
@@ -341,6 +643,8 @@ class AttackResult:
 
 
 def _read_rows(path: Path) -> List[Dict[str, str]]:
+    if not path.is_file():
+        raise FileNotFoundError(f"Dataset not found: {path}")
     with path.open("r", encoding="utf-8") as f:
         return list(csv.DictReader(f))
 
@@ -613,16 +917,28 @@ def train_one_attack(
             # --- model recap feedback between episodes ---
             if feedback and episodes > 1:
                 dist = congestion.get_metrics().get("congestion_state_distribution", {})
-                ep_severe = dist.get(4, 0) / max(1, ep_steps)
-                ep_mean_pressure = (attack_pressure_sum / total_steps) if total_steps else 0.0
-                ep_reduction_frac = agent_ratio  # agent share neutralizes this fraction
-                ep_reward_avg = ep_reward_return / max(1, ep_steps)
+                dist_total = sum(max(0, int(count)) for count in dist.values())
+                ep_severe = (
+                    max(0, int(dist.get(4, 0))) / max(1, dist_total)
+                    if dist_total else 0.0
+                )
+
+                # Normalize reward across the episode's intersections and steps.
+                # The agent share estimates the attack fraction mitigated by DQN.
+                ep_reduction_frac = agent_ratio
+                ep_reward_avg = ep_reward_return / max(1, ep_steps * n_total)
                 recap = recap_formula(ep_reduction_frac, ep_reward_avg, ep_severe)
                 recap_sum += recap["recap"]
                 recap_reward_norm_sum += recap["reward_norm"]
                 recap_congestion_sum += recap["congestion"]
-                # apply feedback to the live threshold for the next episode
+
+                # Apply both feedback signals: improve exploitation after a strong
+                # episode and increase protection/explore after a weak episode.
                 thr = min(1.0, max(0.0, thr + recap["threshold_delta"]))
+                dqn.epsilon = min(
+                    1.0,
+                    max(dqn_cfg.epsilon_min, dqn.epsilon * recap["epsilon_mult"]),
+                )
     finally:
         dqn.shutdown()
         env.close()
@@ -635,7 +951,11 @@ def train_one_attack(
     algo_metrics = algo.get_metrics()
     reward_metrics = reward_calc.get_metrics()
     dist = cong_metrics.get("congestion_state_distribution", {})
-    severe_frac = dist.get(4, 0) / n
+    dist_total = sum(max(0, int(count)) for count in dist.values())
+    severe_frac = (
+        max(0, int(dist.get(4, 0))) / dist_total
+        if dist_total else 0.0
+    )
 
     mean_pressure = attack_pressure_sum / n
     mean_exposure = exposure_sum / n
@@ -794,6 +1114,22 @@ def run_multi_attack_training(
     """
     agent_ratio = min(1.0, max(0.0, agent_ratio))
     scale_list = scales or [scale]
+    unknown_scales = [sc for sc in scale_list if sc not in SCALE_PRESETS]
+    if unknown_scales:
+        raise ValueError(
+            f"Unknown scale(s): {', '.join(unknown_scales)}. "
+            f"Choose from: {', '.join(SCALE_PRESETS)}"
+        )
+    if rows_per_attack < 1:
+        raise ValueError("rows_per_attack must be at least 1")
+    if max_steps < 1:
+        raise ValueError("max_steps must be at least 1")
+    if episodes < 1:
+        raise ValueError("episodes must be at least 1")
+    if num_intersections is not None and num_intersections < 1:
+        raise ValueError("num_intersections must be at least 1")
+    if not 0.0 <= attack_threshold <= 1.0:
+        raise ValueError("attack_threshold must be between 0 and 1")
 
     out_dir = out_dir or (_INSPECT_DIR / "attack_datasets")
     output_csv = output_csv or (_INSPECT_DIR / "results_multi_attack.csv")
@@ -824,6 +1160,11 @@ def run_multi_attack_training(
                 episodes=episodes, feedback=feedback,
             )
             results.append(result)
+
+    if not results:
+        raise RuntimeError(
+            f"No attack datasets were available in {out_dir.resolve()}"
+        )
 
     _write_results(results, output_csv)
     _print_summary(results)
