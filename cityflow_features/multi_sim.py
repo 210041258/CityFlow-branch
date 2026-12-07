@@ -49,9 +49,12 @@ import argparse
 import concurrent.futures
 import threading
 
-from action_space import ActionSpace
-from training_env import TrafficSignalEnv, MockTrafficSimulator, TrafficSimulator
-from panel import MetricsPanel
+from cityflow_features.action_space import ActionSpace
+from cityflow_features.run import (
+    MockTrafficSimulator,
+    TrafficSignalEnv,
+    TrafficSimulator,
+)
 
 
 # ====================================================================== #
@@ -203,11 +206,13 @@ class ParallelEvaluator:
     # Single episode
     # -------------------------------------------------------------- #
     def _run_episode(self, episode_idx, seed):
+        from cityflow_features.panel import MetricsPanel
+
         env = self.env_builder(seed)
         act = self.action_space_builder(seed)
 
         panel = MetricsPanel(history_size=100)
-        obs, info = env.reset(seed=seed)
+        _, info = env.reset(seed=seed)
         panel.record(env=env, action_space=act, step=0)
 
         total_return = 0.0
@@ -228,7 +233,7 @@ class ParallelEvaluator:
 
             act.validate(action)
             applied = act.resolve(action, env._current_phase)
-            obs, reward, term, trunc, info = env.step(applied)
+            _, reward, term, trunc, info = env.step(applied)
             total_return += reward
             step_count += 1
             last_info = info
@@ -295,6 +300,8 @@ class ParallelEvaluator:
     # Aggregation
     # -------------------------------------------------------------- #
     def _aggregate(self, results):
+        from cityflow_features.panel import MetricsPanel
+
         returns = [r['return'] for r in results]
         n = len(returns)
         avg = sum(returns) / n if n else 0.0
@@ -448,10 +455,11 @@ if __name__ == '__main__':
         num_intersections=4, num_phases=4, simulator=multi,
         max_steps=5, sim_dt=1.0, min_green_steps=2, seed=0,
     )
-    obs, _ = env.reset()
+    _obs, _ = env.reset()
+    info = {}
     for _ in range(3):
         action = [0, 1, 2, 3]
-        obs, reward, term, trunc, info = env.step(action)
+        _, reward, term, trunc, info = env.step(action)
     print(f"after 3 steps -> phase_changes={info['phase_changes']} "
           f"avg_return={info['reward_metrics']['reward_avg_episode_return']:+.3f}")
     env.close()

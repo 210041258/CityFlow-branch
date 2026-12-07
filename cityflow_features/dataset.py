@@ -36,10 +36,7 @@ import math
 import random
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Tuple
-
-import matplotlib.pyplot as plt
-import pandas as pd
+from typing import Any, Dict, List, Tuple
 
 
 # ============================================================
@@ -608,6 +605,16 @@ class DatasetVisualizer:
     @staticmethod
     def plot_all(filename: Path) -> None:
         try:
+            import matplotlib.pyplot as plt
+            import pandas as pd
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"matplotlib", "pandas"}:
+                raise
+            raise RuntimeError(
+                "Dataset plotting requires matplotlib and pandas."
+            ) from exc
+
+        try:
             df = pd.read_csv(filename)
         except FileNotFoundError:
             print(f"File not found: {filename}")
@@ -636,7 +643,7 @@ class DatasetVisualizer:
     # -- panels -----------------------------------------------------------
 
     @staticmethod
-    def _plot_queue(ax, df: pd.DataFrame) -> None:
+    def _plot_queue(ax, df: Any) -> None:
         ax.plot(df["Step"], df["Total_Queue"], color="blue", linewidth=0.7)
         ax.set_title("Total Queue over Step")
         ax.set_xlabel("Step")
@@ -644,7 +651,7 @@ class DatasetVisualizer:
         ax.grid(True)
 
     @staticmethod
-    def _plot_reward(ax, df: pd.DataFrame) -> None:
+    def _plot_reward(ax, df: Any) -> None:
         ax.plot(df["Step"], df["Reward"], alpha=0.3, color="red")
         window = min(50, max(1, len(df)))
         rolling = df["Reward"].rolling(window, min_periods=1).mean()
@@ -659,7 +666,7 @@ class DatasetVisualizer:
         ax.grid(True)
 
     @staticmethod
-    def _plot_ber(ax, df: pd.DataFrame) -> None:
+    def _plot_ber(ax, df: Any) -> None:
         ber = df["Residual_BER"]
         # Replace non-positive values so log scale has something to show.
         ber = ber.where(ber > 0, 1e-12)
@@ -671,11 +678,11 @@ class DatasetVisualizer:
         ax.set_title("SNR vs Residual BER (by ECC)")
         ax.set_xlabel("SNR (dB)")
         ax.set_ylabel("Residual BER")
-        plt.colorbar(sc, ax=ax, label="ECC Strength")
+        ax.figure.colorbar(sc, ax=ax, label="ECC Strength")
         ax.grid(True, which="both", ls="--")
 
     @staticmethod
-    def _plot_validity(ax, df: pd.DataFrame) -> None:
+    def _plot_validity(ax, df: Any) -> None:
         vc = df["Datagram_Valid"].value_counts()
         ax.bar(
             ["Dropped", "Valid"],
@@ -686,7 +693,7 @@ class DatasetVisualizer:
         ax.set_ylabel("Count")
 
     @staticmethod
-    def _plot_switches(ax, df: pd.DataFrame) -> None:
+    def _plot_switches(ax, df: Any) -> None:
         max_sw = int(df["Switches"].max()) if len(df) else 0
         ax.hist(
             df["Switches"], bins=range(0, max_sw + 2),
@@ -698,7 +705,7 @@ class DatasetVisualizer:
         ax.grid(True, alpha=0.3)
 
     @staticmethod
-    def _plot_ecc(ax, df: pd.DataFrame) -> None:
+    def _plot_ecc(ax, df: Any) -> None:
         es = df.groupby("ECC_Strength")["ECC_Success"].mean() * 100.0
         ax.bar(
             es.index.astype(str), es.values,

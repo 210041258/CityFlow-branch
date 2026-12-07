@@ -1124,7 +1124,6 @@ class TrafficSignalEnv:
                 if req != self._current_phase[i]:
                     self._episode_phase_changes += 1
                 applied.append(req)
-                self._phase_hold_steps[i] = 0
         
         self.simulator.step(applied, dt=self.sim_dt)
         self._step_count += 1
@@ -1133,8 +1132,11 @@ class TrafficSignalEnv:
         per_intersection_info = {}
         
         for i, iid in enumerate(self._intersection_ids):
+            if applied[i] != self._current_phase[i]:
+                self._phase_hold_steps[i] = 1
+            else:
+                self._phase_hold_steps[i] += 1
             self._current_phase[i] = applied[i]
-            self._phase_hold_steps[i] += 1
             
             state = self.simulator.get_intersection_state(iid)
             self.signal_char.record_signal_state(

@@ -31,7 +31,6 @@ Design notes
 """
 
 import json
-import statistics
 from collections import deque
 
 
@@ -44,6 +43,8 @@ class MetricsPanel:
 
     def __init__(self, history_size=200):
         self.history_size = int(history_size)
+        if self.history_size < 1:
+            raise ValueError("history_size must be at least 1")
         self._history = deque(maxlen=self.history_size)
         self._step = 0
 
@@ -134,7 +135,11 @@ class MetricsPanel:
         if first is None or last is None:
             return {'delta': 0.0, 'direction': 'flat',
                     'first': first, 'last': last}
-        delta = float(last) - float(first)
+        try:
+            delta = float(last) - float(first)
+        except (TypeError, ValueError, OverflowError):
+            return {'delta': 0.0, 'direction': 'flat',
+                    'first': first, 'last': last}
         direction = ('improving' if delta > 0
                      else 'degrading' if delta < 0 else 'flat')
         return {'delta': delta, 'direction': direction,
@@ -194,7 +199,10 @@ class MetricsPanel:
             keys = set(a.get(section, {})) & set(b.get(section, {}))
             for k in keys:
                 va, vb = a[section][k], b[section][k]
-                if isinstance(va, (int, float)) and isinstance(vb, (int, float)):
+                if (isinstance(va, (int, float))
+                    and not isinstance(va, bool)
+                    and isinstance(vb, (int, float))
+                    and not isinstance(vb, bool)):
                     deltas[f"{section}/{k}"] = float(va) - float(vb)
         return deltas
 
