@@ -8,6 +8,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -22,6 +23,12 @@ std::uint64_t bitsOf(double value) {
     return bits;
 }
 
+double doubleFromBits(std::uint64_t bits) {
+    double value = 0.0;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
 void expectRoundTrip(double value) {
     const std::string formatted = dtoa_milo(value);
     char *end = nullptr;
@@ -29,6 +36,20 @@ void expectRoundTrip(double value) {
     ASSERT_NE(end, formatted.c_str()) << "no characters parsed from: " << formatted;
     EXPECT_EQ(*end, '\0') << "trailing characters in: " << formatted;
     EXPECT_EQ(bitsOf(parsed), bitsOf(value)) << "formatted as: " << formatted;
+}
+
+void expectSafeBufferRoundTrip(double value) {
+    char guarded[66];
+    std::memset(guarded, '#', sizeof(guarded));
+    const std::size_t length = dtoa_milo(guarded + 1, sizeof(guarded) - 2, value);
+
+    ASSERT_LT(length, sizeof(guarded) - 2) << "formatted output does not fit";
+    EXPECT_EQ(guarded[0], '#') << "write before output buffer";
+    EXPECT_EQ(guarded[length + 1], '\0');
+    EXPECT_EQ(guarded[length + 2], '#') << "write past terminating NUL";
+    EXPECT_EQ(std::string(guarded + 1), dtoa_milo(value));
+    EXPECT_EQ(dtoa_milo(nullptr, 0, value), length);
+    expectRoundTrip(value);
 }
 
 } // namespace
@@ -86,24 +107,56 @@ TEST(DtoaMiloSafe, NonFiniteValuesHaveStableSpellings) {
     EXPECT_EQ(dtoa_milo(-std::numeric_limits<double>::infinity()), "-inf");
 }
 
-TEST(DtoaMiloSafe, HandlesExtremesAndSubnormals) {
-    const double values[] = {
-        std::numeric_limits<double>::denorm_min(),
-        std::numeric_limits<double>::min(),
-        std::numeric_limits<double>::max(),
-        -std::numeric_limits<double>::denorm_min(),
-        -std::numeric_limits<double>::max(),
-        1e-6,
-        1e-5,
-        1e20,
-        1e21,
-        1e-100,
-        1e100,
+TEST(DtoaMiloSafe, RoundTripsExtremesAndSubnormalTransitions) {
+    // Include the first subnormals, the subnormal/normal boundary, and the
+    // largest finite values, along with their sign-bit counterparts.
+    const std::uint64_t positiveBits[] = {
+        UINT64_C(0x0000000000000001), UINT64_C(0x0000000000000002),
+        UINT64_C(0x0000000000000003), UINT64_C(0x0000000000000004),
+        UINT64_C(0x0000000000000008), UINT64_C(0x0000000000000010),
+        UINT64_C(0x00000000000003e8), UINT64_C(0x000ffffffffffffd),
+        UINT64_C(0x000ffffffffffffe), UINT64_C(0x000fffffffffffff),
+        UINT64_C(0x0010000000000000), UINT64_C(0x0010000000000001),
+        UINT64_C(0x0010000000000002), UINT64_C(0x3fefffffffffffff),
+        UINT64_C(0x3ff0000000000000), UINT64_C(0x3ff0000000000001),
+        UINT64_C(0x7feffffffffffffd), UINT64_C(0x7feffffffffffffe),
+        UINT64_C(0x7fefffffffffffff),
     };
 
-    for (double value : values) {
-        SCOPED_TRACE(value);
-        expectRoundTrip(value);
+    for (std::uint64_t bits : positiveBits) {
+        for (std::uint64_t sign : {UINT64_C(0), UINT64_C(0x8000000000000000)}) {
+            const double value = doubleFromBits(bits | sign);
+            SCOPED_TRACE("bits=0x" + std::to_string(bits | sign));
+            expectSafeBufferRoundTrip(value);
+        }
+    }
+
+    expectSafeBufferRoundTrip(0.0);
+    expectSafeBufferRoundTrip(-0.0);
+}
+
+TEST(DtoaMiloSafe, RoundTripsPowersAndNeighboursAcrossBinaryExponentRange) {
+    // Exercise every representable power-of-two scale from the least
+    // subnormal through the largest finite binade, plus adjacent doubles.
+    for (int exponent = -1074; exponent <= 1023; ++exponent) {
+        const double power = std::ldexp(1.0, exponent);
+        if (!std::isfinite(power) || power == 0.0) {
+            continue;
+        }
+
+        const double values[] = {
+            std::nextafter(power, 0.0), power,
+            std::nextafter(power, std::numeric_limits<double>::infinity()),
+            -std::nextafter(power, 0.0), -power,
+            -std::nextafter(power, std::numeric_limits<double>::infinity()),
+        };
+        for (double value : values) {
+            if (!std::isfinite(value)) {
+                continue;
+            }
+            SCOPED_TRACE("binary exponent=" + std::to_string(exponent));
+            expectSafeBufferRoundTrip(value);
+        }
     }
 }
 
@@ -119,7 +172,7 @@ TEST(DtoaMiloSafe, RoundTripsValuesAdjacentToDecimalBoundaries) {
 
     for (double value : values) {
         SCOPED_TRACE(value);
-        expectRoundTrip(value);
+        expectSafeBufferRoundTrip(value);
     }
 }
 
