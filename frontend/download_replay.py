@@ -1,19 +1,33 @@
 import os
 from urllib.request import urlretrieve
+from urllib.parse import urljoin
 
-files = ["replay.txt", "roadnet.json"]
-repo_url = "https://github.com/cityflow-project/data/raw/master/frontend/replay/"
+FILES = ["replay.txt", "roadnet.json"]
+REPO_URL = (
+    "https://raw.githubusercontent.com/"
+    "cityflow-project/data/master/frontend/replay/"
+)
+DOWNLOAD_FOLDER = "replay"
 
-folder = "replay"
-if __name__ == '__main__':
-    if not (os.path.exists(folder) and os.path.isdir(folder)):
-        os.mkdir(folder)
-        print("make %s folder, done!" % folder)
-    
-    for file_name in files:
-        if os.path.exists(folder + "/" + file_name):
-            print(file_name + " found.")
-        else:
-            print("retrieving %s from cityflow-project/data/frontend/replay" % file_name)
-            urlretrieve(repo_url + file_name, folder + "/" + file_name)
-            print("done!")
+
+def download_files() -> None:
+    os.makedirs(DOWNLOAD_FOLDER, exist_ok=True)
+    print(f"make {DOWNLOAD_FOLDER} folder, done!")
+
+    for file_name in FILES:
+        destination = os.path.join(DOWNLOAD_FOLDER, file_name)
+
+        if os.path.isfile(destination):
+            print(f"{file_name} found.")
+            continue
+
+        print(
+            f"retrieving {file_name} "
+            "from cityflow-project/data/frontend/replay"
+        )
+        urlretrieve(urljoin(REPO_URL, file_name), destination)
+        print("done!")
+
+
+if __name__ == "__main__":
+    download_files()
