@@ -1,1139 +1,1430 @@
 /**
- * Draw Road Network
+ * CityFlow Replay Viewer
+ * ---------------------------------------------------------------------------
+ *  - container size is synced by delta only (no per-frame removeChildren)
+ *  - traffic-light texture is generated once instead of once per road point
+ *  - roadnet geometry is copied instead of mutated, so a redraw cannot flip
+ *    the map (the old drawNode() negated node.outline on every call)
+ *  - traffic-light state is diffed per edge instead of reset wholesale
+ *  - road bounds are cached; getLocalBounds() no longer runs per reset
+ *  - chart back-stepping rebuilds silently and updates once
  */
-id = Math.random().toString(36).substring(2, 15);
 
-BACKGROUND_COLOR = 0xe8ebed;
-LANE_COLOR = 0x586970;
-LANE_BORDER_WIDTH = 1;
-LANE_BORDER_COLOR = 0x82a8ba;
-LANE_INNER_COLOR = 0xbed8e8;
-LANE_DASH = 10;
-LANE_GAP = 12;
-TRAFFIC_LIGHT_WIDTH = 3;
-MAX_TRAFFIC_LIGHT_NUM = 100000;
-ROTATE = 90;
+'use strict';
 
-CAR_LENGTH = 5;
-CAR_WIDTH = 2;
-CAR_COLOR = 0xe8bed4;
+/* ============================== constants ============================== */
 
-CAR_COLORS = [0xf2bfd7, // pink
-            0xb7ebe4,   // cyan
-            0xdbebb7,   // blue
-            0xf5ddb5, 
-            0xd4b5f5];
-CAR_COLORS_NUM = CAR_COLORS.length;
+const BACKGROUND_COLOR      = 0xe8ebed;
+const LANE_COLOR            = 0x586970;
+const LANE_BORDER_WIDTH     = 1;
+const LANE_BORDER_COLOR     = 0x82a8ba;
+const LANE_INNER_COLOR      = 0xbed8e8;
+const LANE_DASH             = 10;
+const LANE_GAP              = 12;
+const TRAFFIC_LIGHT_WIDTH   = 3;
+const MAX_TRAFFIC_LIGHT_NUM = 100000;
+const ROTATE                = 90;
+// hi there __---
+const CAR_LENGTH = 5;
+const CAR_WIDTH  = 2;
 
-NUM_CAR_POOL = 150000;
+const CAR_COLORS = [
+    0xf2bfd7, // pink
+    0xb7ebe4, // cyan
+    0xdbebb7, // blue
+    0xf5ddb5,
+    0xd4b5f5
+];
+const CAR_COLORS_NUM = CAR_COLORS.length;
 
-LIGHT_RED = 0xdb635e;
-LIGHT_GREEN = 0x85ee00;
+/* Hard cap for the lazy sprite pool (sprites are created on demand). */
+const MAX_CAR_SPRITES = 150000;
 
-TURN_SIGNAL_COLOR = 0xFFFFFF;
-TURN_SIGNAL_WIDTH   = 1;
-TURN_SIGNAL_LENGTH  = 5;
+const LIGHT_RED   = 0xdb635e;
+const LIGHT_GREEN = 0x85ee00;
+const LIGHT_OTHER = 0x808080;
 
-HIGHLIGHT_COLOR = 0xffc107;
-TRAIL_LEN = 60;
+const TURN_SIGNAL_COLOR  = 0xFFFFFF;
+const TURN_SIGNAL_WIDTH  = 1;
+const TURN_SIGNAL_LENGTH = 5;
 
-var simulation, roadnet, steps;
-var nodes = {};
-var edges = {};
-var logs;
-var gettingLog = false;
+const HIGHLIGHT_COLOR = 0xffc107;
+const TRAIL_LEN       = 60;
 
-let Application = PIXI.Application,
-    Sprite = PIXI.Sprite,
-    Graphics = PIXI.Graphics,
-    Container = PIXI.Container,
-    ParticleContainer = PIXI.particles.ParticleContainer,
-    Texture = PIXI.Texture,
-    Rectangle = PIXI.Rectangle
-;
+const FRAME_MS            = 1000 / 60;
+const MAX_STEPS_PER_FRAME = 60;
 
-var controls = new function () {
-    this.replaySpeedMax = 1;
-    this.replaySpeedMin = 0.01;
-    this.replaySpeed = 0.5;
-    this.paused = false;
+/* ============================== PIXI shim ============================== */
+
+const {
+    Application,
+    Sprite,
+    Graphics,
+    Container,
+    Texture,
+    Rectangle,
+    Point
+} = PIXI;
+
+const ParticleContainer = PIXI.particles ? PIXI.particles.ParticleContainer
+                                         : PIXI.ParticleContainer;
+
+/* ================================ state ================================ */
+
+const controls = {
+    replaySpeedMax: 1,
+    replaySpeedMin: 0.01,
+    replaySpeed: 0.5,
+    paused: false
 };
 
-var trafficLightsG = {};
+let simulation = null;
+let roadnet    = null;
+let logs       = null;
 
-var app, viewport, renderer, simulatorContainer, carContainer, trafficLightContainer;
-var turnSignalContainer;
-var carPool;
-var trailContainer;
+/** @type {Map<string, object>} */
+const nodes = new Map();
+/** @type {Map<string, object>} */
+const edges = new Map();
+/** @type {Map<string, PIXI.Sprite[]>} */
+const trafficLightsG = new Map();
 
-var cnt = 0;
-var frameElapsed = 0;
-var totalStep;
+let app, viewport, renderer, simulatorContainer;
+let carContainer, trafficLightContainer, turnSignalContainer, trailContainer;
 
-var nodeCarNum = document.getElementById("car-num");
-var nodeProgressPercentage = document.getElementById("progress-percentage");
-var nodeTotalStep = document.getElementById("total-step-num");
-var nodeCurrentStep = document.getElementById("current-step-num");
-var nodeSelectedEntity = document.getElementById("selected-entity");
-var nodeSpeed = document.getElementById("speed");
+let carTexture = null;
+let turnSignalTextures = [];
 
-var SPEED = 3, SCALE_SPEED = 1.01;
-var LEFT = 37, UP = 38, RIGHT = 39, DOWN = 40;
-var MINUS = 189, EQUAL = 187, P = 80;
-var LEFT_BRACKET = 219, RIGHT_BRACKET = 221; 
-var ONE = 49, TWO = 50;
-var SPACE = 32;
+/* Lazily created [carSprite, signalSprite] pairs, indexed by draw order. */
+let carPool = [];
 
-var keyDown = new Set();
+/* Edges whose traffic lights were controlled in the previous frame.
+   Used to reset only edges that drop out of the schedule. */
+let prevControlledEdges = new Set();
 
-var turnSignalTextures = [];
+let cnt = 0;
+let totalStep = 0;
 
-let pauseButton = document.getElementById("pause");
-let nodeCanvas = document.getElementById("simulator-canvas");
-let replayControlDom = document.getElementById("replay-control");
-let replaySpeedDom = document.getElementById("replay-speed");
-let stepBackBtn = document.getElementById("step-back");
-let stepFwdBtn = document.getElementById("step-fwd");
-let loopToggle = document.getElementById("loop-toggle");
-let resetViewBtn = document.getElementById("reset-view-btn");
-let fullscreenBtn = document.getElementById("fullscreen-btn");
-let vehicleSearch = document.getElementById("vehicle-search");
-let searchBtn = document.getElementById("search-btn");
-let trailToggle = document.getElementById("trail-toggle");
-let themeToggle = document.getElementById("theme-toggle");
-let dropZone = document.getElementById("drop-zone");
-
-let vehicleDetailsPanel = document.getElementById("vehicle-details");
-let detId = document.getElementById("det-id");
-let detPos = document.getElementById("det-pos");
-let detSpeed = document.getElementById("det-speed");
-let detLane = document.getElementById("det-lane");
-
+let ready   = false;
 let loading = false;
-let infoDOM = document.getElementById("info");
-let selectedDOM = document.getElementById("selected-entity");
+
+/* Playback bookkeeping */
+let lastDrawnStep = -1;
+let accumulator   = 0;
+let lastTimestamp = 0;
+let dirty         = true;
+
+/* Feature state */
+let debugMode         = false;
+let loopEnabled       = false;
+let trailEnabled      = false;
+let selectedVehicleId = null;
+let searchTerm        = '';
+let trailLastStep     = -1;
+
+/** vehicle id -> {x, y} from the previous drawn step */
+const prevPositions = new Map();
+/** @type {PIXI.Point[]} */
+let trailPoints = [];
+
+/* ================================== DOM ================================ */
+
+const nodeCarNum             = document.getElementById('car-num');
+const nodeProgressPercentage = document.getElementById('progress-percentage');
+const nodeTotalStep          = document.getElementById('total-step-num');
+const nodeCurrentStep        = document.getElementById('current-step-num');
+const nodeSelectedEntity     = document.getElementById('selected-entity');
+const nodeSpeed              = document.getElementById('speed');
+
+const pauseButton      = document.getElementById('pause');
+const nodeCanvas       = document.getElementById('simulator-canvas');
+const replayControlDom = document.getElementById('replay-control');
+const replaySpeedDom   = document.getElementById('replay-speed');
+const stepBackBtn      = document.getElementById('step-back');
+const stepFwdBtn       = document.getElementById('step-fwd');
+const loopToggle       = document.getElementById('loop-toggle');
+const resetViewBtn     = document.getElementById('reset-view-btn');
+const fullscreenBtn    = document.getElementById('fullscreen-btn');
+const vehicleSearch    = document.getElementById('vehicle-search');
+const searchBtn        = document.getElementById('search-btn');
+const trailToggle      = document.getElementById('trail-toggle');
+const themeToggle      = document.getElementById('theme-toggle');
+const dropZone         = document.getElementById('drop-zone');
+
+const vehicleDetailsPanel = document.getElementById('vehicle-details');
+const detId    = document.getElementById('det-id');
+const detPos   = document.getElementById('det-pos');
+const detSpeed = document.getElementById('det-speed');
+const detLane  = document.getElementById('det-lane');
+
+const infoDOM     = document.getElementById('info');
+const selectedDOM = document.getElementById('selected-entity');
+
+const RoadnetFileDom = document.getElementById('roadnet-file');
+const ReplayFileDom  = document.getElementById('replay-file');
+const ChartFileDom   = document.getElementById('chart-file');
+
+const chartContainerDOM = document.getElementById('chart-container');
+
+/* =============================== helpers =============================== */
 
 function infoAppend(msg) {
-    infoDOM.innerText += "- " + msg + "\n";
+    infoDOM.innerText += '- ' + msg + '\n';
 }
 
 function infoReset() {
-    infoDOM.innerText = "";
+    infoDOM.innerText = '';
 }
 
-/**
- * Upload files
- */
-let ready = false;
+function transCoord(point) {
+    return [point[0], -point[1]];
+}
 
-let roadnetData = [];
-let replayData = [];
-let chartData = [];
+const colorCache = new Map();
 
-function handleChooseFile(v, label_dom) {
-    return function(evt) {
-        let file = evt.target.files[0];
-        if (file) label_dom.innerText = file.name;
+function stringHash(str) {
+    let hash = 0;
+    let p = 127, pPow = 1;
+    const m = 1e9 + 9;
+    for (let i = 0; i < str.length; i++) {
+        hash = (hash + str.charCodeAt(i) * pPow) % m;
+        pPow = (pPow * p) % m;
+    }
+    return hash;
+}
+
+function carColorFor(id) {
+    let c = colorCache.get(id);
+    if (c === undefined) {
+        c = CAR_COLORS[stringHash(id) % CAR_COLORS_NUM];
+        colorCache.set(id, c);
+    }
+    return c;
+}
+
+function drawLine(graphics, a, b) {
+    graphics.moveTo(a.x, a.y);
+    graphics.lineTo(b.x, b.y);
+}
+
+function drawDashLine(graphics, pointA, pointB, dash = 16, gap = 8) {
+    const direct   = pointA.directTo(pointB);
+    const distance = pointA.distanceTo(pointB);
+
+    let currentPoint    = pointA;
+    let currentDistance = 0;
+
+    while (true) {
+        graphics.moveTo(currentPoint.x, currentPoint.y);
+
+        let length;
+        let finish = false;
+        if (currentDistance + dash >= distance) {
+            length = distance - currentDistance;
+            finish = true;
+        } else {
+            length = dash;
+        }
+
+        currentPoint = currentPoint.moveAlong(direct, length);
+        graphics.lineTo(currentPoint.x, currentPoint.y);
+
+        if (finish) break;
+        currentDistance += length;
+
+        if (currentDistance + gap >= distance) break;
+
+        currentPoint = currentPoint.moveAlong(direct, gap);
+        currentDistance += gap;
     }
 }
 
-function uploadFile(v, file, callback) {
-    let reader = new FileReader();
-    reader.onloadstart = function () {
-        infoAppend("Loading " + file.name);
+function statusToColor(status) {
+    switch (status) {
+        case 'r': return LIGHT_RED;
+        case 'g': return LIGHT_GREEN;
+        default:  return LIGHT_OTHER;
+    }
+}
+
+/** Split a replay line into its car part and its traffic-light part. */
+function parseLogLine(line) {
+    const sep  = line.indexOf(';');
+    const cars = sep === -1 ? line : line.slice(0, sep);
+    const tls  = sep === -1 ? ''   : line.slice(sep + 1);
+    return { cars: cars.split(','), tls: tls.split(',') };
+}
+
+/* ================================= theme =============================== */
+
+function setTheme(dark) {
+    document.body.classList.toggle('dark', dark);
+    localStorage.setItem('cityflow-dark', dark ? '1' : '0');
+}
+
+function initTheme() {
+    const saved = localStorage.getItem('cityflow-dark');
+    const dark  = saved !== null
+        ? saved === '1'
+        : !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+
+    themeToggle.innerHTML = dark
+        ? '<i class="fas fa-sun h5"></i>'
+        : '<i class="fas fa-moon h5"></i>';
+    setTheme(dark);
+}
+
+themeToggle.addEventListener('click', function () {
+    const dark = !document.body.classList.contains('dark');
+    themeToggle.innerHTML = dark
+        ? '<i class="fas fa-sun h5"></i>'
+        : '<i class="fas fa-moon h5"></i>';
+    setTheme(dark);
+});
+
+initTheme();
+
+/* ============================= file loading ============================ */
+
+const roadnetData = [];
+const replayData  = [];
+const chartData   = [];
+
+function handleChooseFile(labelDom) {
+    return function (evt) {
+        const file = evt.target.files[0];
+        if (file) labelDom.innerText = file.name;
     };
-    reader.onerror = function() {
-        infoAppend("Loading " + file.name + " failed");
-    }
+}
+
+function uploadFile(store, file, callback) {
+    const reader = new FileReader();
+    reader.onloadstart = () => infoAppend('Loading ' + file.name);
+    reader.onerror = function () {
+        infoAppend('Loading ' + file.name + ' failed');
+        loading = false;
+    };
     reader.onload = function (e) {
-        infoAppend(file.name + " loaded");
-        v[0] = e.target.result;
+        infoAppend(file.name + ' loaded');
+        store[0] = e.target.result;
         callback();
     };
     try {
         reader.readAsText(file);
     } catch (e) {
-        infoAppend("Loading failed");
-        console.error(e.message);
+        infoAppend('Loading failed');
+        console.error(e);
+        loading = false;
     }
 }
 
-let debugMode = false;
-let chartLog;
-let showChart = false;
-let chartConainterDOM = document.getElementById("chart-container");
+RoadnetFileDom.addEventListener('change',
+    handleChooseFile(document.getElementById('roadnet-label')), false);
+ReplayFileDom.addEventListener('change',
+    handleChooseFile(document.getElementById('replay-label')), false);
+ChartFileDom.addEventListener('change',
+    handleChooseFile(document.getElementById('chart-label')), false);
 
-// New feature state
-let loopEnabled = false;
-let trailEnabled = false;
-let selectedVehicleId = null;
-let searchTerm = "";
-let prevPositions = new Map();   // vehicle id -> {x, y}
-let trailPoints = [];            // Point[] for selected vehicle trail
+document.getElementById('start-btn').addEventListener('click', function () {
+    const roadnetFile = RoadnetFileDom.files[0];
+    const replayFile  = ReplayFileDom.files[0];
+    const chartFile   = ChartFileDom.files[0] || null;
 
-function setTheme(dark) {
-    if (dark) document.body.classList.add("dark");
-    else document.body.classList.remove("dark");
-    localStorage.setItem("cityflow-dark", dark ? "1" : "0");
-}
-
-function initTheme() {
-    let saved = localStorage.getItem("cityflow-dark");
-    let dark = saved ? saved === "1" : window.matchMedia &&
-        window.matchMedia("(prefers-color-scheme: dark)").matches;
-    themeToggle.innerHTML = dark ? '<i class="fas fa-sun h5"></i>' : '<i class="fas fa-moon h5"></i>';
-    setTheme(dark);
-}
-
-themeToggle.addEventListener("click", function () {
-    let dark = !document.body.classList.contains("dark");
-    themeToggle.innerHTML = dark ? '<i class="fas fa-sun h5"></i>' : '<i class="fas fa-moon h5"></i>';
-    setTheme(dark);
+    if (!roadnetFile || !replayFile) {
+        infoAppend('Please choose both a roadnet (.json) and a replay (.txt) file');
+        return;
+    }
+    loadFiles(roadnetFile, replayFile, chartFile);
 });
 
-function start() {
+function loadFiles(roadnetFile, replayFile, chartFile) {
     if (loading) return;
     loading = true;
     infoReset();
-    prevPositions.clear();
-    selectedVehicleId = null;
-    searchTerm = "";
-    vehicleSearch.value = "";
-    trailPoints = [];
-    if (trailContainer) trailContainer.clear();
-    vehicleDetailsPanel.classList.add("d-none");
-    uploadFile(roadnetData, RoadnetFileDom.files[0], function(){
-    uploadFile(replayData, ReplayFileDom.files[0], function(){
-        let after_update = function() {
-            infoAppend("drawing roadnet");
-            ready = false;
-            document.getElementById("guide").classList.add("d-none");
-            hideCanvas();
-            try {
-                simulation = JSON.parse(roadnetData[0]);
-            } catch (e) {
-                infoAppend("Parsing roadnet file failed");
-                loading = false;
-                return;
+
+    uploadFile(roadnetData, roadnetFile, function () {
+        uploadFile(replayData, replayFile, function () {
+            if (chartFile) {
+                uploadFile(chartData, chartFile, function () {
+                    parseAndDraw(true);
+                });
+            } else {
+                parseAndDraw(false);
             }
-            try {
-                logs = replayData[0].split('\n');
-                logs.pop();
-            } catch (e) {
-                infoAppend("Reading replay file failed");
-                loading = false;
-                return;
-            }
-
-            totalStep = logs.length;
-            if (showChart) {
-                chartConainterDOM.classList.remove("d-none");
-                let chart_lines = chartData[0].split('\n');
-                if (chart_lines.length == 0) {
-                    infoAppend("Chart file is empty");
-                    showChart = false;
-                }
-                chartLog = [];
-                for (let i = 0 ; i < totalStep ; ++i) {
-                    let step_data = chart_lines[i + 1].split(/[ \t]+/);
-                    chartLog.push([]);
-                    for (let j = 0; j < step_data.length; ++j) {
-                        chartLog[i].push(parseFloat(step_data[j]));
-                    }
-                }
-                chart.init(chart_lines[0], chartLog[0].length, totalStep);
-            }else {
-                chartConainterDOM.classList.add("d-none");
-            }
-
-            controls.paused = false;
-            cnt = 0;
-            debugMode = document.getElementById("debug-mode").checked;
-            loopEnabled = loopToggle.checked;
-            trailEnabled = trailToggle.checked;
-            setTimeout(function () {
-                try {
-                    drawRoadnet();
-                } catch (e) {
-                    infoAppend("Drawing roadnet failed");
-                    console.error(e.message);
-                    loading = false;
-                    return;
-                }
-                ready = true;
-                loading = false;
-                infoAppend("Start replaying");
-            }, 200);
-        };
-
-
-        if (ChartFileDom.value) {
-            showChart = true;
-            uploadFile(chartData, ChartFileDom.files[0], after_update);
-        } else {
-            showChart = false;
-            after_update();
-        }
-
-    }); // replay callback
-    }); // roadnet callback
+        });
+    });
 }
 
-let RoadnetFileDom = document.getElementById("roadnet-file");
-let ReplayFileDom = document.getElementById("replay-file");
-let ChartFileDom = document.getElementById("chart-file");
+function parseAndDraw(hasChart) {
+    infoAppend('drawing roadnet');
+    ready = false;
+    document.getElementById('guide').classList.add('d-none');
+    hideCanvas();
 
-RoadnetFileDom.addEventListener("change",
-    handleChooseFile(roadnetData, document.getElementById("roadnet-label")), false);
-ReplayFileDom.addEventListener("change",
-    handleChooseFile(replayData, document.getElementById("replay-label")), false);
-ChartFileDom.addEventListener("change",
-    handleChooseFile(chartData, document.getElementById("chart-label")), false);
+    try {
+        simulation = JSON.parse(roadnetData[0]);
+    } catch (e) {
+        infoAppend('Parsing roadnet file failed');
+        loading = false;
+        return;
+    }
+    if (!simulation || !simulation.static ||
+        !Array.isArray(simulation.static.nodes) ||
+        !Array.isArray(simulation.static.edges)) {
+        infoAppend('Roadnet file does not contain a valid static road network');
+        loading = false;
+        return;
+    }
 
-document.getElementById("start-btn").addEventListener("click", start);
+    logs = replayData[0].split('\n').filter(l => l.trim().length > 0);
+    if (!logs.length) {
+        infoAppend('Replay file is empty');
+        loading = false;
+        return;
+    }
 
-document.getElementById("slow-btn").addEventListener("click", function() {
-    updateReplaySpeed(controls.replaySpeed - 0.1);
-})
+    totalStep = logs.length;
 
-document.getElementById("fast-btn").addEventListener("click", function() {
-    updateReplaySpeed(controls.replaySpeed + 0.1);
-})
+    showChart = !!hasChart;
+    if (showChart) {
+        try {
+            const lines = chartData[0].split('\n').filter(l => l.trim().length);
+            chartLog = [];
+            for (let i = 0; i < totalStep; ++i) {
+                const raw = lines[i + 1];
+                chartLog.push(raw
+                    ? raw.split(/[ \t]+/).filter(s => s.length).map(parseFloat)
+                    : []);
+            }
+            chartContainerDOM.classList.remove('d-none');
+            chart.init(lines[0] || '', Math.max(1, (chartLog[0] || []).length), totalStep);
+        } catch (e) {
+            console.error(e);
+            infoAppend('Reading chart file failed');
+            showChart = false;
+            chartContainerDOM.classList.add('d-none');
+        }
+    } else {
+        chartContainerDOM.classList.add('d-none');
+    }
 
-function updateReplaySpeed(speed){
-    speed = Math.min(speed, 1);
-    speed = Math.max(speed, 0);
+    finishLoad();
+}
+
+function finishLoad() {
+    controls.paused = false;
+    cnt = 0;
+    debugMode    = !!(document.getElementById('debug-mode') || {}).checked;
+    loopEnabled  = loopToggle.checked;
+    trailEnabled = trailToggle.checked;
+
+    resetPlaybackState();
+
+    selectedVehicleId = null;
+    searchTerm = '';
+    vehicleSearch.value = '';
+    vehicleDetailsPanel.classList.add('d-none');
+    nodeSelectedEntity.innerText = '—';
+
+    // Draw after the browser has had a chance to lay the canvas out.
+    setTimeout(function () {
+        try {
+            drawRoadnet();
+        } catch (e) {
+            console.error(e);
+            infoAppend('Drawing roadnet failed');
+            loading = false;
+            return;
+        }
+        ready = true;
+        loading = false;
+        dirty = true;
+        infoAppend('Start replaying');
+    }, 200);
+}
+
+/* ============================ drag and drop ============================ */
+
+['dragenter', 'dragover'].forEach(function (evt) {
+    nodeCanvas.addEventListener(evt, function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        dropZone.classList.add('drag-over');
+    }, false);
+});
+
+['dragleave', 'drop'].forEach(function (evt) {
+    nodeCanvas.addEventListener(evt, function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        dropZone.classList.remove('drag-over');
+    }, false);
+});
+
+nodeCanvas.addEventListener('drop', function (e) {
+    handleDroppedFiles(e.dataTransfer.files);
+}, false);
+
+function handleDroppedFiles(files) {
+    if (loading) return;
+
+    let roadnetFile = null, replayFile = null, chartFile = null;
+    for (let i = 0; i < files.length; ++i) {
+        const name = files[i].name.toLowerCase();
+        if (name.endsWith('.json')) roadnetFile = files[i];
+        else if (name.endsWith('.txt')) replayFile = files[i];
+        else if (name.endsWith('.csv') || name.endsWith('.log')) chartFile = files[i];
+    }
+
+    if (!roadnetFile || !replayFile) {
+        infoAppend('Drag & drop requires both a roadnet (.json) and a replay (.txt) file');
+        return;
+    }
+    loadFiles(roadnetFile, replayFile, chartFile);
+}
+
+/* ============================== playback =============================== */
+
+function updateReplaySpeed(speed) {
+    speed = Math.min(speed, controls.replaySpeedMax);
+    speed = Math.max(speed, controls.replaySpeedMin);
     controls.replaySpeed = speed;
-    replayControlDom.value = speed * 100;
+    replayControlDom.value = (speed * 100).toFixed(0);
     replaySpeedDom.innerHTML = speed.toFixed(2);
 }
 
 updateReplaySpeed(0.5);
 
-replayControlDom.addEventListener('change', function(e){
+document.getElementById('slow-btn').addEventListener('click', function () {
+    updateReplaySpeed(controls.replaySpeed - 0.1);
+});
+
+document.getElementById('fast-btn').addEventListener('click', function () {
+    updateReplaySpeed(controls.replaySpeed + 0.1);
+});
+
+replayControlDom.addEventListener('change', function () {
+    updateReplaySpeed(replayControlDom.value / 100);
+});
+replayControlDom.addEventListener('input', function () {
     updateReplaySpeed(replayControlDom.value / 100);
 });
 
-stepBackBtn.addEventListener("click", function() {
-    if (!ready) return;
-    stepBackward();
-});
+function resetPlaybackState() {
+    prevPositions.clear();
+    trailPoints   = [];
+    trailLastStep = -1;
+    lastDrawnStep = -1;
+    accumulator   = 0;
+    lastTimestamp = 0;
+    if (trailContainer) trailContainer.clear();
+}
 
-stepFwdBtn.addEventListener("click", function() {
-    if (!ready) return;
-    stepForward();
-});
-
-loopToggle.addEventListener("change", function() {
-    loopEnabled = loopToggle.checked;
-});
-
-resetViewBtn.addEventListener("click", function() {
-    if (!ready || !simulatorContainer) return;
-    viewport.reset();
-    let bounds = simulatorContainer.getBounds();
-    simulatorContainer.pivot.set(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
-    simulatorContainer.position.set(renderer.width / 2, renderer.height / 2);
-});
-
-fullscreenBtn.addEventListener("click", function() {
-    let canvas = nodeCanvas;
-    if (!document.fullscreenElement) {
-        canvas.requestFullscreen().catch(() => {});
-        fullscreenBtn.innerHTML = '<i class="fas fa-compress-arrows-alt"></i> Exit Fullscreen';
-    } else {
-        document.exitFullscreen();
-        fullscreenBtn.innerHTML = '<i class="fas fa-compress-arrows-alt"></i> Fullscreen';
+function togglePause() {
+    if (controls.paused && !loopEnabled && cnt >= totalStep - 1) {
+        // Restart from the beginning when "play" is pressed at the end.
+        cnt = 0;
+        resetPlaybackState();
     }
-});
+    controls.paused = !controls.paused;
+    lastTimestamp = 0;
+    dirty = true;
+}
 
-document.addEventListener("fullscreenchange", function() {
-    if (document.fullscreenElement) {
-        fullscreenBtn.innerHTML = '<i class="fas fa-compress-arrows-alt"></i> Exit Fullscreen';
-    } else {
-        fullscreenBtn.innerHTML = '<i class="fas fa-compress-arrows-alt"></i> Fullscreen';
+function advanceStep() {
+    if (cnt >= totalStep - 1) {
+        if (loopEnabled) {
+            cnt = 0;
+            resetPlaybackState();
+            return true;
+        }
+        controls.paused = true;
+        return false;
     }
-});
-
-searchBtn.addEventListener("click", function() {
-    if (!ready) return;
-    searchTerm = vehicleSearch.value.trim();
-    if (searchTerm) {
-        selectedVehicleId = searchTerm;
-        infoAppend("Searching for vehicle: " + searchTerm);
-    } else {
-        selectedVehicleId = null;
-        vehicleDetailsPanel.classList.add("d-none");
-    }
-});
-
-trailToggle.addEventListener("change", function() {
-    trailEnabled = trailToggle.checked;
-    if (!trailEnabled && trailContainer) {
-        trailContainer.clear();
-    }
-});
+    cnt++;
+    return true;
+}
 
 function stepForward() {
+    if (!ready) return;
+    controls.paused = true;
     cnt = (cnt + 1) % totalStep;
-    drawStep(cnt);
+    if (cnt === 0) resetPlaybackState();
+    dirty = true;
 }
 
 function stepBackward() {
-    cnt = (cnt - 1) % totalStep;
-    cnt = (cnt + totalStep) % totalStep;
-    drawStep(cnt);
+    if (!ready) return;
+    controls.paused = true;
+    cnt = (cnt - 1 + totalStep) % totalStep;
+    if (cnt === totalStep - 1) resetPlaybackState();
+    dirty = true;
 }
+
+pauseButton.addEventListener('click', togglePause);
+stepBackBtn.addEventListener('click', stepBackward);
+stepFwdBtn.addEventListener('click', stepForward);
+
+loopToggle.addEventListener('change', function () {
+    loopEnabled = loopToggle.checked;
+});
+
+trailToggle.addEventListener('change', function () {
+    trailEnabled = trailToggle.checked;
+    if (!trailEnabled) {
+        trailPoints   = [];
+        trailLastStep = -1;
+        if (trailContainer) trailContainer.clear();
+    }
+    dirty = true;
+});
+
+nodeCanvas.addEventListener('dblclick', function () {
+    if (ready) togglePause();
+});
+
+resetViewBtn.addEventListener('click', function () {
+    if (!ready || !simulatorContainer || !viewport) return;
+    fitView();
+});
+
+fullscreenBtn.addEventListener('click', function () {
+    if (!document.fullscreenElement) {
+        nodeCanvas.requestFullscreen().catch(function () {});
+    } else {
+        document.exitFullscreen().catch(function () {});
+    }
+});
+
+document.addEventListener('fullscreenchange', function () {
+    fullscreenBtn.innerHTML = document.fullscreenElement
+        ? '<i class="fas fa-compress-arrows-alt"></i> Exit Fullscreen'
+        : '<i class="fas fa-expand-arrows-alt"></i> Fullscreen';
+    if (document.fullscreenElement && viewport) {
+        const w = nodeCanvas.offsetWidth;
+        const h = nodeCanvas.offsetHeight;
+        renderer.resize(w, h);
+        if (typeof viewport.resize === 'function') viewport.resize(w, h);
+        computeRoadBounds();
+        fitView();
+    }
+});
+
+/* ============================== selection ============================== */
 
 function selectVehicle(id) {
     selectedVehicleId = id;
     nodeSelectedEntity.innerText = id;
     vehicleSearch.value = id;
     searchTerm = id;
-    vehicleDetailsPanel.classList.remove("d-none");
+    vehicleDetailsPanel.classList.remove('d-none');
+    dirty = true;
 }
 
 function clearSelection() {
     selectedVehicleId = null;
-    nodeSelectedEntity.innerText = "—";
-    vehicleDetailsPanel.classList.add("d-none");
+    searchTerm = '';
+    nodeSelectedEntity.innerText = '—';
+    vehicleSearch.value = '';
+    vehicleDetailsPanel.classList.add('d-none');
+    trailPoints   = [];
+    trailLastStep = -1;
+    if (trailContainer) trailContainer.clear();
+    dirty = true;
 }
 
-document.addEventListener('keydown', function(e) {
-    if (e.keyCode == P) {
-        controls.paused = !controls.paused;
-    } else if (e.keyCode == ONE) {
-        updateReplaySpeed(Math.max(controls.replaySpeed / 1.5, controls.replaySpeedMin));
-    } else if (e.keyCode == TWO ) {
-        updateReplaySpeed(Math.min(controls.replaySpeed * 1.5, controls.replaySpeedMax));
-    } else if (e.keyCode == LEFT_BRACKET) {
-        if (!ready) return;
-        stepBackward();
-    } else if (e.keyCode == RIGHT_BRACKET) {
-        if (!ready) return;
-        stepForward();
-    } else if (e.keyCode == SPACE) {
-        controls.paused = !controls.paused;
-    } else {
-        keyDown.add(e.keyCode)
+function runSearch() {
+    if (!ready) return;
+    searchTerm = vehicleSearch.value.trim();
+    if (!searchTerm) {
+        clearSelection();
+        return;
+    }
+    const { cars } = parseLogLine(logs[cnt]);
+    let match = null;
+    for (const entry of cars) {
+        if (!entry) continue;
+        const parts = entry.split(' ');
+        if (parts.length >= 4 && parts[3].indexOf(searchTerm) !== -1) {
+            match = parts[3];
+            break;
+        }
+    }
+    if (!match) {
+        nodeSelectedEntity.innerText = searchTerm + ' (not in step)';
+        vehicleDetailsPanel.classList.add('d-none');
+        selectedVehicleId = searchTerm;
+        trailPoints   = [];
+        trailLastStep = -1;
+        dirty = true;
+        infoAppend('Vehicle not found in current step: ' + searchTerm);
+        return;
+    }
+    selectedVehicleId = match;
+    vehicleSearch.value = match;
+    searchTerm = match;
+    trailPoints   = [];
+    trailLastStep = -1;
+    infoAppend('Searching for vehicle: ' + searchTerm);
+    dirty = true;
+}
+
+searchBtn.addEventListener('click', runSearch);
+
+vehicleSearch.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') {
+        e.preventDefault();
+        runSearch();
+    } else if (e.key === 'Escape') {
+        clearSelection();
     }
 });
 
-document.addEventListener('keyup', (e) => keyDown.delete(e.keyCode));
+/* ============================== keyboard =============================== */
 
-nodeCanvas.addEventListener('dblclick', function(e){
-    controls.paused = !controls.paused;
+const KEY = {
+    LEFT: 37, UP: 38, RIGHT: 39, DOWN: 40,
+    MINUS: 189, EQUAL: 187, P: 80,
+    LEFT_BRACKET: 219, RIGHT_BRACKET: 221,
+    ONE: 49, TWO: 50, SPACE: 32, ESC: 27
+};
+
+const keyDown = new Set();
+
+function isTypingTarget(el) {
+    if (!el) return false;
+    const tag = el.tagName;
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
+}
+
+document.addEventListener('keydown', function (e) {
+    if (isTypingTarget(e.target)) return;
+    if (!ready) return;
+
+    switch (e.keyCode) {
+        case KEY.P:
+        case KEY.SPACE:
+            e.preventDefault();
+            togglePause();
+            break;
+        case KEY.ONE:
+            updateReplaySpeed(controls.replaySpeed / 1.5);
+            break;
+        case KEY.TWO:
+            updateReplaySpeed(controls.replaySpeed * 1.5);
+            break;
+        case KEY.LEFT_BRACKET:
+            stepBackward();
+            break;
+        case KEY.RIGHT_BRACKET:
+            stepForward();
+            break;
+        case KEY.ESC:
+            clearSelection();
+            break;
+        default:
+            keyDown.add(e.keyCode);
+    }
 });
 
-pauseButton.addEventListener('click', function(e){
-    controls.paused = !controls.paused;
+document.addEventListener('keyup', function (e) {
+    keyDown.delete(e.keyCode);
 });
+
+/* ================================ canvas =============================== */
 
 function initCanvas() {
+    const w = nodeCanvas.offsetWidth  || window.innerWidth;
+    const h = nodeCanvas.offsetHeight || window.innerHeight;
+
     app = new Application({
-        width: nodeCanvas.offsetWidth,
-        height: nodeCanvas.offsetHeight,
+        width: w,
+        height: h,
         transparent: false,
         backgroundColor: BACKGROUND_COLOR
     });
 
-    nodeCanvas.appendChild(app.view);
-    app.view.classList.add("d-none");
+    const view = app.view || app.canvas;
+    nodeCanvas.appendChild(view);
+    view.classList.add('d-none');
 
     renderer = app.renderer;
-    renderer.interactive = true;
     renderer.autoResize = true;
+    renderer.resize(w, h);
 
-    renderer.resize(nodeCanvas.offsetWidth, nodeCanvas.offsetHeight);
     app.ticker.add(run);
 
-    window.addEventListener("resize", function() {
-    if (!app) return;
-    renderer.resize(nodeCanvas.offsetWidth, nodeCanvas.offsetHeight);
-    if (viewport && typeof viewport.resize === "function") viewport.resize(window.innerWidth, window.innerHeight);
-});
+    let resizeQueued = false;
+    window.addEventListener('resize', function () {
+        if (resizeQueued) return;
+        resizeQueued = true;
+        requestAnimationFrame(function () {
+            resizeQueued = false;
+            if (!app) return;
+            const nw = nodeCanvas.offsetWidth  || window.innerWidth;
+            const nh = nodeCanvas.offsetHeight || window.innerHeight;
+            renderer.resize(nw, nh);
+            if (viewport && typeof viewport.resize === 'function') {
+                viewport.resize(nw, nh);
+            }
+            // recompute the cached fit after the viewport resized
+            computeRoadBounds();
+            fitView();
+        });
+    });
 }
 
 function showCanvas() {
-    document.getElementById("spinner").classList.add("d-none");
-    app.view.classList.remove("d-none");
+    document.getElementById('spinner').classList.add('d-none');
+    if (app) (app.view || app.canvas).classList.remove('d-none');
 }
 
 function hideCanvas() {
-    document.getElementById("spinner").classList.remove("d-none");
-    app.view.classList.add("d-none");
+    document.getElementById('spinner').classList.remove('d-none');
+    if (app) (app.view || app.canvas).classList.add('d-none');
 }
 
+/* Cached at load time: simulatorContainer.getLocalBounds() is O(children),
+   and the roadnet geometry never changes at runtime. */
+let roadBounds = null;
+
+function computeRoadBounds() {
+    if (!simulatorContainer) {
+        roadBounds = null;
+        return;
+    }
+    roadBounds = simulatorContainer.getLocalBounds();
+}
+
+function fitView() {
+    if (!viewport || !simulatorContainer) return;
+
+    if (!roadBounds) computeRoadBounds();
+    if (!roadBounds || !roadBounds.width || !roadBounds.height) return;
+
+    const padding = 40;
+    const scale = Math.min(
+        (renderer.width  - padding * 2) / roadBounds.width,
+        (renderer.height - padding * 2) / roadBounds.height
+    );
+    viewport.setZoom(Math.max(0.01, Math.min(1, scale)), true);
+    viewport.moveCenter(
+        roadBounds.x + roadBounds.width  / 2,
+        roadBounds.y + roadBounds.height / 2
+    );
+}
+
+/* ============================== roadnet ================================ */
+
 function drawRoadnet() {
+    // Clean up the previous run before rebuilding.
     if (simulatorContainer) {
-        simulatorContainer.destroy(true);
+        simulatorContainer.destroy({ children: true });
+        simulatorContainer = null;
+    }
+    if (viewport) {
+        viewport.destroy({ children: true });
+        viewport = null;
     }
     app.stage.removeChildren();
+    roadBounds = null;
+
     viewport = new Viewport.Viewport({
-        screenWidth: window.innerWidth,
-        screenHeight: window.innerHeight,
-        interaction: app.renderer.plugins.interaction
+        screenWidth:  renderer.width,
+        screenHeight: renderer.height,
+        interaction:  renderer.plugins.interaction
     });
-    viewport
-        .drag()
-        .pinch()
-        .wheel()
-        .decelerate();
+    viewport.drag().pinch().wheel().decelerate();
     app.stage.addChild(viewport);
+
     simulatorContainer = new Container();
     viewport.addChild(simulatorContainer);
 
     roadnet = simulation.static;
-    nodes = [];
-    edges = [];
-    trafficLightsG = {};
+    nodes.clear();
+    edges.clear();
+    trafficLightsG.clear();
+    prevControlledEdges = new Set();
+    colorCache.clear();
 
-    for (let i = 0, len = roadnet.nodes.length;i < len;++i) {
-        node = roadnet.nodes[i];
-        node.point = new Point(transCoord(node.point));
-        nodes[node.id] = node;
+    // Build our own geometry objects so the source JSON is never mutated.
+    for (let i = 0, len = roadnet.nodes.length; i < len; ++i) {
+        const raw = roadnet.nodes[i];
+        nodes.set(raw.id, {
+            id: raw.id,
+            virtual: raw.virtual,
+            width: raw.width,
+            outline: raw.outline,
+            point: new Point(...transCoord(raw.point))
+        });
     }
 
-    for (let i = 0, len = roadnet.edges.length;i < len;++i) {
-        edge = roadnet.edges[i];
-        edge.from = nodes[edge.from];
-        edge.to = nodes[edge.to];
-        for (let j = 0, len = edge.points.length;j < len;++j) {
-            edge.points[j] = new Point(transCoord(edge.points[j]));
-        }
-        edges[edge.id] = edge;
+    for (let i = 0, len = roadnet.edges.length; i < len; ++i) {
+        const raw = roadnet.edges[i];
+        edges.set(raw.id, {
+            id: raw.id,
+            nLane: raw.nLane,
+            laneWidths: raw.laneWidths,
+            from: nodes.get(raw.from),
+            to:   nodes.get(raw.to),
+            points: raw.points.map(p => new Point(...transCoord(p)))
+        });
     }
 
-    /**
-     * Draw Map
-     */
-    trafficLightContainer = new ParticleContainer(MAX_TRAFFIC_LIGHT_NUM, {tint: true});
-    let mapContainer, mapGraphics;
+    /* --- map --- */
+    trafficLightContainer = new ParticleContainer(MAX_TRAFFIC_LIGHT_NUM, { tint: true });
+
+    let mapContainer = null;
+    let mapGraphics  = null;
     if (debugMode) {
         mapContainer = new Container();
         simulatorContainer.addChild(mapContainer);
-    }else {
+    } else {
         mapGraphics = new Graphics();
         simulatorContainer.addChild(mapGraphics);
     }
 
-    for (nodeId in nodes) {
-        if (!nodes[nodeId].virtual) {
-            let nodeGraphics;
-            if (debugMode) {
-                nodeGraphics = new Graphics();
-                mapContainer.addChild(nodeGraphics);
-            } else {
-                nodeGraphics = mapGraphics;
-            }
-            drawNode(nodes[nodeId], nodeGraphics);
-        }
+    for (const node of nodes.values()) {
+        if (node.virtual) continue;
+        let g = debugMode ? new Graphics() : mapGraphics;
+        if (debugMode) mapContainer.addChild(g);
+        drawNode(node, g);
     }
-    for (edgeId in edges) {
-        let edgeGraphics;
-        if (debugMode) {
-            edgeGraphics = new Graphics();
-            mapContainer.addChild(edgeGraphics);
-        } else {
-            edgeGraphics = mapGraphics;
-        }
-        drawEdge(edges[edgeId], edgeGraphics);
+
+    // One 1x1 white texture reused by every traffic light sprite.
+    const lightG = new Graphics();
+    lightG.lineStyle(TRAFFIC_LIGHT_WIDTH, 0xFFFFFF);
+    lightG.moveTo(0, 0);
+    lightG.lineTo(1, 0);
+    const lightTexture = renderer.generateTexture(lightG);
+    lightG.destroy();
+
+    for (const edge of edges.values()) {
+        let g = debugMode ? new Graphics() : mapGraphics;
+        if (debugMode) mapContainer.addChild(g);
+        drawEdge(edge, g, lightTexture);
     }
-    let bounds = simulatorContainer.getBounds();
-    simulatorContainer.pivot.set(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
-    simulatorContainer.position.set(renderer.width / 2, renderer.height / 2);
+
     simulatorContainer.addChild(trafficLightContainer);
 
-    /**
-     * Settings for Cars
-     */
-    TURN_SIGNAL_LENGTH = CAR_LENGTH;
-    TURN_SIGNAL_WIDTH  = CAR_WIDTH / 2;
-
-    var carG = new Graphics();
+    /* --- car textures --- */
+    const carG = new Graphics();
     carG.lineStyle(0);
     carG.beginFill(0xFFFFFF, 0.8);
     carG.drawRect(0, 0, CAR_LENGTH, CAR_WIDTH);
+    carG.endFill();
+    carTexture = renderer.generateTexture(carG);
+    carG.destroy();
 
-    let carTexture = renderer.generateTexture(carG);
+    // Three bands of exactly one CAR_WIDTH each: left / straight / right.
+    const signalG = new Graphics();
+    signalG.beginFill(TURN_SIGNAL_COLOR, 0.7);
+    signalG.drawRect(0, 0,             TURN_SIGNAL_LENGTH, TURN_SIGNAL_WIDTH);
+    signalG.drawRect(0, CAR_WIDTH,     TURN_SIGNAL_LENGTH, TURN_SIGNAL_WIDTH);
+    signalG.drawRect(0, 2 * CAR_WIDTH, TURN_SIGNAL_LENGTH, TURN_SIGNAL_WIDTH);
+    signalG.endFill();
+    const signalTexture = renderer.generateTexture(signalG);
+    signalG.destroy();
 
-    let signalG = new Graphics();
-    signalG.beginFill(TURN_SIGNAL_COLOR, 0.7).drawRect(0,0, TURN_SIGNAL_LENGTH, TURN_SIGNAL_WIDTH)
-           .drawRect(0, 3 * CAR_WIDTH - TURN_SIGNAL_WIDTH, TURN_SIGNAL_LENGTH, TURN_SIGNAL_WIDTH).endFill();
-    let turnSignalTexture = renderer.generateTexture(signalG);
+    turnSignalTextures = [
+        new Texture(signalTexture, new Rectangle(0, 0,             TURN_SIGNAL_LENGTH, CAR_WIDTH)),
+        new Texture(signalTexture, new Rectangle(0, CAR_WIDTH,     TURN_SIGNAL_LENGTH, CAR_WIDTH)),
+        new Texture(signalTexture, new Rectangle(0, 2 * CAR_WIDTH, TURN_SIGNAL_LENGTH, CAR_WIDTH))
+    ];
 
-    let signalLeft = new Texture(turnSignalTexture, new Rectangle(0, 0, TURN_SIGNAL_LENGTH, CAR_WIDTH));
-    let signalStraight = new Texture(turnSignalTexture, new Rectangle(0, CAR_WIDTH, TURN_SIGNAL_LENGTH, CAR_WIDTH));
-    let signalRight = new Texture(turnSignalTexture, new Rectangle(0, CAR_WIDTH * 2, TURN_SIGNAL_LENGTH, CAR_WIDTH));
-    turnSignalTextures = [signalLeft, signalStraight, signalRight];
-
-
+    /* --- containers --- */
     carPool = [];
-    if (debugMode)
-        carContainer = new Container();
-    else
-        carContainer = new ParticleContainer(NUM_CAR_POOL, {rotation: true, tint: true});
+    carContainer = debugMode
+        ? new Container()
+        : new ParticleContainer(MAX_CAR_SPRITES, { rotation: true, tint: true });
 
-
-    turnSignalContainer = new ParticleContainer(NUM_CAR_POOL, {rotation: true, tint: true});
+    turnSignalContainer = new ParticleContainer(MAX_CAR_SPRITES, { rotation: true, tint: true });
     trailContainer = new Graphics();
+
     simulatorContainer.addChild(carContainer);
     simulatorContainer.addChild(turnSignalContainer);
     simulatorContainer.addChild(trailContainer);
-    for (let i = 0, len = NUM_CAR_POOL;i < len;++i) {
-        //var car = Sprite.fromImage("images/car.png")
-        let car = new Sprite(carTexture);
-        let signal = new Sprite(turnSignalTextures[1]);
-        car.anchor.set(1, 0.5);
 
-        if (debugMode) {
-            car.interactive = true;
-            car.buttonMode = true;
-            car.on('mouseover', function () {
-                selectedDOM.innerText = car.name;
-                car.alpha = 0.8;
-            });
-            car.on('mouseout', function () {
-                car.alpha = 1;
-                if (selectedVehicleId !== car.name) {
-                    selectedDOM.innerText = "—";
-                }
-            });
-            car.on('click', function () {
-                selectVehicle(car.name);
-            });
-        }
-        signal.anchor.set(1, 0.5);
-        carPool.push([car, signal]);
-    }
+    // Cache the road bounds once, after the geometry is on stage.
+    computeRoadBounds();
+
+    fitView();
     showCanvas();
 
     return true;
 }
 
-function appendText(id, text) {
-    let p = document.createElement("span");
-    p.innerText = text;
-    document.getElementById("info").appendChild(p);
-    document.getElementById("info").appendChild(document.createElement("br"));
-}
-
-var nodeStats, nodeRange;
-
-initCanvas();
-
-
-function transCoord(point) {
-    return [point[0], -point[1]];
-}
-
-PIXI.Graphics.prototype.drawLine = function(pointA, pointB) {
-    this.moveTo(pointA.x, pointA.y);
-    this.lineTo(pointB.x, pointB.y);
-}
-
-PIXI.Graphics.prototype.drawDashLine = function(pointA, pointB, dash = 16, gap = 8) {
-    let direct = pointA.directTo(pointB);
-    let distance = pointA.distanceTo(pointB);
-
-    let currentPoint = pointA;
-    let currentDistance = 0;
-    let length;
-    let finish = false;
-    while (true) {
-        this.moveTo(currentPoint.x, currentPoint.y);
-        if (currentDistance + dash >= distance) {
-            length = distance - currentDistance;
-            finish = true;
-        } else {
-            length = dash
-        }
-        currentPoint = currentPoint.moveAlong(direct, length);
-        this.lineTo(currentPoint.x, currentPoint.y);
-        if (finish) break;
-        currentDistance += length;
-
-        if (currentDistance + gap >= distance) {
-            break;
-        } else {
-            currentPoint = currentPoint.moveAlong(direct, gap);
-            currentDistance += gap;
-        }
-    }
-};
-
 function drawNode(node, graphics) {
+    const outline = node.outline;
+
     graphics.beginFill(LANE_COLOR);
-    let outline = node.outline;
-    for (let i = 0 ; i < outline.length ; i+=2) {
-        outline[i+1] = -outline[i+1];
-        if (i == 0)
-            graphics.moveTo(outline[i], outline[i+1]);
-        else
-            graphics.lineTo(outline[i], outline[i+1]);
+    for (let i = 0; i < outline.length; i += 2) {
+        const x =  outline[i];
+        const y = -outline[i + 1];      // never mutate the source array
+        if (i === 0) graphics.moveTo(x, y);
+        else         graphics.lineTo(x, y);
     }
     graphics.endFill();
 
     if (debugMode) {
-        graphics.hitArea = new PIXI.Polygon(outline);
+        const poly = [];
+        for (let i = 0; i < outline.length; i += 2) {
+            poly.push(outline[i], -outline[i + 1]);
+        }
+        graphics.hitArea    = new PIXI.Polygon(poly);
         graphics.interactive = true;
-        graphics.on("mouseover", function () {
+        graphics.on('mouseover', function () {
             selectedDOM.innerText = node.id;
             graphics.alpha = 0.5;
         });
-        graphics.on("mouseout", function () {
+        graphics.on('mouseout', function () {
             graphics.alpha = 1;
         });
     }
-
 }
 
-function drawEdge(edge, graphics) {
-    let from = edge.from;
-    let to = edge.to;
-    let points = edge.points;
+function drawEdge(edge, graphics, lightTexture) {
+    const from   = edge.from;
+    const to     = edge.to;
+    const points = edge.points;
 
     let pointA, pointAOffset, pointB, pointBOffset;
     let prevPointBOffset = null;
 
     let roadWidth = 0;
-    edge.laneWidths.forEach(function(l){
-        roadWidth += l;
-    }, 0);
+    for (let i = 0; i < edge.laneWidths.length; ++i) roadWidth += edge.laneWidths[i];
 
-    let coords = [], coords1 = [];
+    const coords  = [];
+    const coords1 = [];
 
-    for (let i = 1;i < points.length;++i) {
-        if (i == 1){
-            pointA = points[0].moveAlongDirectTo(points[1], from.virtual ? 0 : from.width);
+    for (let i = 1; i < points.length; ++i) {
+        if (i === 1) {
+            pointA       = points[0].moveAlongDirectTo(points[1], from.virtual ? 0 : from.width);
             pointAOffset = points[0].directTo(points[1]).rotate(ROTATE);
         } else {
-            pointA = points[i-1];
+            pointA       = points[i - 1];
             pointAOffset = prevPointBOffset;
         }
-        if (i == points.length - 1) {
-            pointB = points[i].moveAlongDirectTo(points[i-1], to.virtual ? 0 : to.width);
-            pointBOffset = points[i-1].directTo(points[i]).rotate(ROTATE);
+
+        if (i === points.length - 1) {
+            pointB       = points[i].moveAlongDirectTo(points[i - 1], to.virtual ? 0 : to.width);
+            pointBOffset = points[i - 1].directTo(points[i]).rotate(ROTATE);
         } else {
-            pointB = points[i];
-            pointBOffset = points[i-1].directTo(points[i+1]).rotate(ROTATE);
+            pointB       = points[i];
+            pointBOffset = points[i - 1].directTo(points[i + 1]).rotate(ROTATE);
         }
         prevPointBOffset = pointBOffset;
 
-        lightG = new Graphics();
-        lightG.lineStyle(TRAFFIC_LIGHT_WIDTH, 0xFFFFFF);
-        lightG.drawLine(new Point(0, 0), new Point(1, 0));
-        lightTexture = renderer.generateTexture(lightG);
-
-        // Draw Traffic Lights
-        if (i == points.length-1 && !to.virtual) {
-            edgeTrafficLights = [];
-            prevOffset = offset = 0;
-            for (lane = 0;lane < edge.nLane;++lane) {
+        /* Traffic lights at the head of the edge. */
+        if (i === points.length - 1 && !to.virtual) {
+            const edgeLights = [];
+            let prevOffset = 0;
+            let offset = 0;
+            for (let lane = 0; lane < edge.nLane; ++lane) {
                 offset += edge.laneWidths[lane];
-                var light = new Sprite(lightTexture);
+
+                const light = new Sprite(lightTexture);
                 light.anchor.set(0, 0.5);
                 light.scale.set(offset - prevOffset, 1);
-                point_ = pointB.moveAlong(pointBOffset, prevOffset);
-                light.position.set(point_.x, point_.y);
+                light.tint = LIGHT_OTHER;   // default = unsignalized
+
+                const p = pointB.moveAlong(pointBOffset, prevOffset);
+                light.position.set(p.x, p.y);
                 light.rotation = pointBOffset.getAngleInRadians();
-                edgeTrafficLights.push(light);
-                prevOffset = offset;
+
+                edgeLights.push(light);
                 trafficLightContainer.addChild(light);
+
+                prevOffset = offset;
             }
-            trafficLightsG[edge.id] = edgeTrafficLights;
+            trafficLightsG.set(edge.id, edgeLights);
         }
 
-        // Draw Roads
+        /* Road surface. */
         graphics.lineStyle(LANE_BORDER_WIDTH, LANE_BORDER_COLOR, 1);
-        graphics.drawLine(pointA, pointB);
+        drawLine(graphics, pointA, pointB);
 
-        pointA1 = pointA.moveAlong(pointAOffset, roadWidth);
-        pointB1 = pointB.moveAlong(pointBOffset, roadWidth);
+        const pointA1 = pointA.moveAlong(pointAOffset, roadWidth);
+        const pointB1 = pointB.moveAlong(pointBOffset, roadWidth);
 
         graphics.lineStyle(0);
         graphics.beginFill(LANE_COLOR);
 
-        coords = coords.concat([pointA.x, pointA.y, pointB.x, pointB.y]);
-        coords1 = coords1.concat([pointA1.y, pointA1.x, pointB1.y, pointB1.x]);
+        coords.push(pointA.x, pointA.y, pointB.x, pointB.y);
+        coords1.push(pointA1.y, pointA1.x, pointB1.y, pointB1.x);
 
-        graphics.drawPolygon([pointA.x, pointA.y, pointB.x, pointB.y, pointB1.x, pointB1.y, pointA1.x, pointA1.y]);
+        graphics.drawPolygon([
+            pointA.x, pointA.y,
+            pointB.x, pointB.y,
+            pointB1.x, pointB1.y,
+            pointA1.x, pointA1.y
+        ]);
         graphics.endFill();
 
-        offset = 0;
-        for (let lane = 0, len = edge.nLane-1;lane < len;++lane) {
+        /* Lane dividers. */
+        let offset = 0;
+        for (let lane = 0; lane < edge.nLane - 1; ++lane) {
             offset += edge.laneWidths[lane];
             graphics.lineStyle(LANE_BORDER_WIDTH, LANE_INNER_COLOR);
-            graphics.drawDashLine(pointA.moveAlong(pointAOffset, offset), pointB.moveAlong(pointBOffset, offset), LANE_DASH, LANE_GAP);
+            drawDashLine(
+                graphics,
+                pointA.moveAlong(pointAOffset, offset),
+                pointB.moveAlong(pointBOffset, offset),
+                LANE_DASH,
+                LANE_GAP
+            );
         }
-
-        offset += edge.laneWidths[edge.nLane-1];
     }
 
     if (debugMode) {
-        coords = coords.concat(coords1.reverse());
+        const hitCoords = coords.concat(coords1.reverse());
         graphics.interactive = true;
-        graphics.hitArea = new PIXI.Polygon(coords);
-        graphics.on("mouseover", function () {
+        graphics.hitArea     = new PIXI.Polygon(hitCoords);
+        graphics.on('mouseover', function () {
             graphics.alpha = 0.5;
             selectedDOM.innerText = edge.id;
         });
-
-        graphics.on("mouseout", function () {
+        graphics.on('mouseout', function () {
             graphics.alpha = 1;
         });
     }
 }
 
-function run(delta) {
-    let redraw = false;
+/* ============================ main loop ================================ */
 
-    if (ready && (!controls.paused || redraw)) {
-        try {
-            drawStep(cnt);
-        }catch (e) {
-            infoAppend("Error occurred when drawing");
-            ready = false;
-        }
-        if (!controls.paused) {
-            frameElapsed += 1;
-            if (frameElapsed >= 1 / controls.replaySpeed ** 2) {
-                cnt += 1;
-                frameElapsed = 0;
-                if (cnt == totalStep) {
-                    if (loopEnabled) {
-                        cnt = 0;
-                    } else {
-                        controls.paused = true;
-                        cnt = 0;
-                    }
-                }
+function run() {
+    if (!ready) return;
+
+    const now = performance.now();
+    if (lastTimestamp === 0) lastTimestamp = now;
+    let dt = now - lastTimestamp;
+    lastTimestamp = now;
+    if (dt > 250) dt = 250;                 // tab was hidden / breakpoint hit
+
+    if (!controls.paused) {
+        // Matches the old timing: at speed 1 -> one step per frame @60fps.
+        accumulator += controls.replaySpeed * controls.replaySpeed * (dt / FRAME_MS);
+
+        let budget = MAX_STEPS_PER_FRAME;
+        while (accumulator >= 1 && budget > 0) {
+            accumulator -= 1;
+            budget--;
+            if (!advanceStep()) {
+                accumulator = 0;
+                break;
             }
         }
+        if (budget <= 0) accumulator = 0;
     }
-}
 
-function _statusToColor(status) {
-    switch (status) {
-        case 'r':
-            return LIGHT_RED;
-        case 'g':
-            return LIGHT_GREEN;
-        default:
-            return 0x808080;  
-    }
-}
-
-function stringHash(str) {
-    let hash = 0;
-    let p = 127, p_pow = 1;
-    let m = 1e9 + 9;
-    for (let i = 0; i < str.length; i++) {
-        hash = (hash + str.charCodeAt(i) * p_pow) % m;
-        p_pow = (p_pow * p) % m;
-    }
-    return hash;
-}
-
-function drawTrail() {
-    if (!trailEnabled || !selectedVehicleId) {
-        trailContainer.clear();
-        return;
-    }
-    // find selected vehicle's current position in this step's logs
-    if (cnt < 0 || cnt >= logs.length) return;
-    let [carLogs] = logs[cnt].split(';');
-    carLogs = carLogs.split(',');
-    let found = null;
-    for (let i = 0, len = carLogs.length - 1; i < len; ++i) {
-        let carLog = carLogs[i].split(' ');
-        if (carLog[3] === selectedVehicleId) {
-            found = [parseFloat(carLog[0]), parseFloat(carLog[1])];
-            break;
+    if (dirty || lastDrawnStep !== cnt) {
+        try {
+            drawStep(cnt);
+        } catch (e) {
+            console.error(e);
+            infoAppend('Error occurred when drawing');
+            ready = false;
         }
     }
-    if (!found) {
-        trailContainer.clear();
-        return;
-    }
-    let pos = transCoord(found);
-    let pt = new Point(pos[0], pos[1]);
-    trailPoints.push(pt);
-    if (trailPoints.length > TRAIL_LEN) trailPoints.shift();
+}
 
+/* ============================== drawing ================================ */
+
+/* Sprite pool: sprites are created once.  The ParticleContainer is resized
+   by delta only, so when the car count is stable there are zero addChild /
+   removeChild calls per frame. */
+function getCarSprites(index) {
+    let pair = carPool[index];
+    if (pair) return pair;
+
+    const car = new Sprite(carTexture);
+    car.anchor.set(1, 0.5);
+
+    if (debugMode) {
+        car.interactive = true;
+        car.buttonMode  = true;
+        car.on('mouseover', function () {
+            selectedDOM.innerText = car.name;
+            car.alpha = 0.8;
+        });
+        car.on('mouseout', function () {
+            car.alpha = 1;
+            if (selectedVehicleId !== car.name) selectedDOM.innerText = '—';
+        });
+        car.on('click', function () {
+            selectVehicle(car.name);
+        });
+    }
+
+    const signal = new Sprite(turnSignalTextures[1]);
+    signal.anchor.set(1, 0.5);
+
+    pair = [car, signal];
+    carPool[index] = pair;
+    return pair;
+}
+
+/* Resize a container down to `target` children, or up from the pool.
+   Only touches the tail, so the cost is proportional to the *delta*, not
+   the total number of cars. */
+function syncContainerSize(container, target, spriteIndex) {
+    const children = container.children;
+    while (children.length > target) {
+        container.removeChildAt(children.length - 1);
+    }
+    while (children.length < target) {
+        const idx = children.length;
+        const pair = carPool[idx];
+        if (!pair) return;          // shouldn't happen: pool grew alongside
+        container.addChild(pair[spriteIndex]);
+    }
+}
+
+function drawTrailGeometry() {
     trailContainer.clear();
-    if (trailPoints.length < 2) return;
-    trailContainer.lineStyle(0);
+    if (!trailEnabled || trailPoints.length < 2) return;
+
     for (let i = 0; i < trailPoints.length - 1; ++i) {
-        let alpha = (i + 1) / trailPoints.length;
+        const alpha = (i + 1) / trailPoints.length;
         trailContainer.lineStyle(2, HIGHLIGHT_COLOR, alpha);
-        trailContainer.moveTo(trailPoints[i].x, trailPoints[i].y);
+        trailContainer.moveTo(trailPoints[i].x,     trailPoints[i].y);
         trailContainer.lineTo(trailPoints[i + 1].x, trailPoints[i + 1].y);
     }
 }
 
-function drawStep(step) {
-    if (showChart && (step > chart.ptr || step == 0)) {
-        if (step == 0) {
-            chart.clear();
+function updateChartForStep(step) {
+    if (!showChart || !chart.chart) return;
+    if (step === chart.ptr) return;
+
+    if (step < chart.ptr || step === 0) {
+        // Rebuild silently, then update exactly once.
+        chart.clear();
+        for (let i = 0; i <= step; ++i) {
+            chart.pushSilent(chartLog[i] || []);
         }
-        chart.ptr = step;
-        chart.addData(chartLog[step]);
+    } else {
+        // Forward step (possibly multiple steps at once).
+        for (let i = chart.ptr + 1; i <= step; ++i) {
+            chart.pushSilent(chartLog[i] || []);
+        }
+    }
+    chart.ptr = step;
+    chart.chart.update();
+}
+
+/* Only touch lights on edges that are controlled this step, then reset the
+   few edges that dropped out. Saves one full pass over every light. */
+function updateTrafficLights(tlLogs) {
+    const currentlyControlled = new Set();
+
+    for (const entry of tlLogs) {
+        if (!entry) continue;
+
+        const parts = entry.split(' ');
+        const edgeId = parts[0];
+        currentlyControlled.add(edgeId);
+
+        const lights = trafficLightsG.get(edgeId);
+        if (!lights) continue;
+
+        for (let i = 0; i < parts.length - 1; ++i) {
+            const sprite = lights[i];
+            if (!sprite) continue;
+            const status = parts[i + 1];
+            sprite.tint  = statusToColor(status);
+            sprite.alpha = status === 'i' ? 0 : 1;
+        }
     }
 
-    let [carLogs, tlLogs] = logs[step].split(';');
-
-    tlLogs = tlLogs.split(',');
-    carLogs = carLogs.split(',');
-    
-    let tlLog, tlEdge, tlStatus;
-    for (let i = 0, len = tlLogs.length;i < len;++i) {
-        tlLog = tlLogs[i].split(' ');
-        tlEdge = tlLog[0];
-        tlStatus = tlLog.slice(1);
-        for (let j = 0, len = tlStatus.length;j < len;++j) {
-            trafficLightsG[tlEdge][j].tint = _statusToColor(tlStatus[j]);
-            if (tlStatus[j] == 'i' ) {
-                trafficLightsG[tlEdge][j].alpha = 0;
-            }else{
-                trafficLightsG[tlEdge][j].alpha = 1;
+    if (prevControlledEdges.size) {
+        for (const edgeId of prevControlledEdges) {
+            if (currentlyControlled.has(edgeId)) continue;
+            const lights = trafficLightsG.get(edgeId);
+            if (!lights) continue;
+            for (const light of lights) {
+                light.tint  = LIGHT_OTHER;
+                light.alpha = 1;
             }
         }
     }
+    prevControlledEdges = currentlyControlled;
+}
 
-    carContainer.removeChildren();
-    turnSignalContainer.removeChildren();
-    let carLog, position, length, width;
-    let totalSpeed = 0;
-    let movingCars = 0;
+function drawCars(carLogs, step) {
+    let totalSpeed    = 0;
+    let movingCars    = 0;
     let foundSelected = false;
+    let carCount      = 0;
 
-    for (let i = 0, len = carLogs.length - 1;i < len;++i) {
-        carLog = carLogs[i].split(' ');
-        position = transCoord([parseFloat(carLog[0]), parseFloat(carLog[1])]);
-        length = parseFloat(carLog[5]);
-        width = parseFloat(carLog[6]);
-        let vid = carLog[3];
-        let laneChange = parseInt(carLog[4]) + 1;
+    for (const entry of carLogs) {
+        if (!entry) continue;
 
-        // per-vehicle speed (units per step)
-        let prev = prevPositions.get(vid);
+        const carLog = entry.split(' ');
+        if (carLog.length < 7) continue;
+
+        const x  =  parseFloat(carLog[0]);
+        const y  = -parseFloat(carLog[1]);
+        const a  = 2 * Math.PI - (parseFloat(carLog[2]) || 0);
+        const vid = carLog[3];
+        const laneChange = (parseInt(carLog[4], 10) || 0) + 1;
+        const length = parseFloat(carLog[5]);
+        const width  = parseFloat(carLog[6]);
+
+        /* per-vehicle speed, derived from previous step */
+        const prev = prevPositions.get(vid);
         let speed = 0;
         if (prev) {
-            let dx = position[0] - prev.x;
-            let dy = position[1] - prev.y;
+            const dx = x - prev.x;
+            const dy = y - prev.y;
             speed = Math.sqrt(dx * dx + dy * dy);
         }
-        prevPositions.set(vid, {x: position[0], y: position[1]});
+        prevPositions.set(vid, { x, y });
+
         if (speed > 0.01) {
             totalSpeed += speed;
-            movingCars += 1;
+            movingCars++;
         }
 
-        let isSelected = (selectedVehicleId === vid);
-        let isSearchMatch = (searchTerm && vid.indexOf(searchTerm) !== -1);
+        const isSelected    = selectedVehicleId !== null && selectedVehicleId === vid;
+        const isSearchMatch = !!searchTerm && vid.indexOf(searchTerm) !== -1;
+        const [car, signal] = getCarSprites(carCount);
 
-        carPool[i][0].position.set(position[0], position[1]);
-        carPool[i][0].rotation = 2*Math.PI - parseFloat(carLog[2]);
-        carPool[i][0].name = vid;
-        let carColorId = stringHash(vid) % CAR_COLORS_NUM;
-        carPool[i][0].tint = CAR_COLORS[carColorId];
-        carPool[i][0].width = length;
-        carPool[i][0].height = width;
-        if (isSelected || isSearchMatch) {
-            carPool[i][0].tint = HIGHLIGHT_COLOR;
-            carPool[i][0].alpha = 1;
-        }
-        carContainer.addChild(carPool[i][0]);
+        car.position.set(x, y);
+        car.rotation = a;
+        car.name     = vid;
+        car.tint     = (isSelected || isSearchMatch) ? HIGHLIGHT_COLOR : carColorFor(vid);
+        car.scale.set(length / CAR_LENGTH, width / CAR_WIDTH);
 
-        carPool[i][1].position.set(position[0], position[1]);
-        carPool[i][1].rotation = carPool[i][0].rotation;
-        carPool[i][1].texture = turnSignalTextures[laneChange];
-        carPool[i][1].width = length;
-        carPool[i][1].height = width;
-        turnSignalContainer.addChild(carPool[i][1]);
+        signal.position.set(x, y);
+        signal.rotation = a;
+        signal.texture  = turnSignalTextures[laneChange] || turnSignalTextures[1];
+        signal.scale.set(length / CAR_LENGTH, width / CAR_WIDTH);
+
+        carCount++;
 
         if (isSelected) {
             foundSelected = true;
-            detId.innerText = vid;
-            detPos.innerText = position[0].toFixed(1) + ", " + position[1].toFixed(1);
-            detSpeed.innerText = speed.toFixed(2) + " units/step";
-            detLane.innerText = laneChange;
-            if (!vehicleDetailsPanel.classList.contains("d-none")) {
-                // keep visible
+            detId.innerText    = vid;
+            detPos.innerText   = x.toFixed(1) + ', ' + y.toFixed(1);
+            detSpeed.innerText = speed.toFixed(2) + ' units/step';
+            detLane.innerText  = laneChange;
+
+            if (trailEnabled && trailLastStep !== step) {
+                trailPoints.push(new Point(x, y));
+                if (trailPoints.length > TRAIL_LEN) trailPoints.shift();
+                trailLastStep = step;
             }
         }
     }
 
-    // average speed across vehicles
-    let avgSpeed = movingCars > 0 ? (totalSpeed / movingCars) : 0;
-    nodeSpeed.innerText = avgSpeed.toFixed(2);
+    // Shrink/grow the containers by the delta only.
+    syncContainerSize(carContainer,        carCount, 0);
+    syncContainerSize(turnSignalContainer, carCount, 1);
 
-    if (foundSelected) {
-        nodeSelectedEntity.innerText = selectedVehicleId;
-        vehicleDetailsPanel.classList.remove("d-none");
-    } else if (selectedVehicleId && !searchTerm) {
-        nodeSelectedEntity.innerText = selectedVehicleId + " (not in step)";
+    if (!foundSelected) {
+        trailPoints   = [];
+        trailLastStep = -1;
     }
 
-    nodeCarNum.innerText = carLogs.length-1;
-    nodeTotalStep.innerText = totalStep;
-    nodeCurrentStep.innerText = cnt+1;
-    nodeProgressPercentage.innerText = (cnt / totalStep * 100).toFixed(2) + "%";
-
-    drawTrail();
+    return {
+        carCount,
+        averageSpeed: movingCars > 0 ? totalSpeed / movingCars : 0,
+        foundSelected
+    };
 }
 
-/*
-Chart
- */
-let chart = {
+function updateHud(step, cars) {
+    nodeSpeed.innerText = cars.averageSpeed.toFixed(2);
+
+    if (cars.foundSelected) {
+        nodeSelectedEntity.innerText = selectedVehicleId;
+        vehicleDetailsPanel.classList.remove('d-none');
+    } else if (selectedVehicleId) {
+        nodeSelectedEntity.innerText = selectedVehicleId + ' (not in step)';
+    }
+
+    nodeCarNum.innerText             = cars.carCount;
+    nodeTotalStep.innerText          = totalStep;
+    nodeCurrentStep.innerText        = step + 1;
+    nodeProgressPercentage.innerText = (step / totalStep * 100).toFixed(2) + '%';
+}
+
+function drawStep(step) {
+    if (!logs || step < 0 || step >= logs.length) return;
+
+    updateChartForStep(step);
+
+    if (step !== lastDrawnStep + 1) {
+        prevPositions.clear();
+        trailPoints   = [];
+        trailLastStep = -1;
+    }
+
+    const { cars: carLogs, tls: tlLogs } = parseLogLine(logs[step]);
+    updateTrafficLights(tlLogs);
+    const cars = drawCars(carLogs, step);
+    updateHud(step, cars);
+    drawTrailGeometry();
+
+    lastDrawnStep = step;
+    dirty = false;
+}
+
+/* ================================ chart ================================ */
+
+let chartLog  = [];
+let showChart = false;
+
+const chart = {
     max_steps: 3600,
-    data: {
-        labels: [],
-        series: [[]]
-    },
+    data: { labels: [], series: [[]] },
     options: {
         showPoint: false,
         lineSmooth: false,
-        axisX: {
-            showGrid: false,
-            showLabel: false
-        }
+        axisX: { showGrid: false, showLabel: false }
     },
-    init : function(title, series_cnt, max_step){
-        document.getElementById("chart-title").innerText = title;
-        this.max_steps = max_step;
+    chart: null,
+    ptr: 0,
+
+    init: function (title, seriesCnt, maxStep) {
+        document.getElementById('chart-title').innerText = title;
+
+        if (this.chart) {
+            this.chart.destroy();
+            this.chart = null;
+        }
+
+        this.max_steps   = Math.max(1, maxStep);
         this.data.labels = new Array(this.max_steps);
         this.data.series = [];
-        for (let i = 0 ; i < series_cnt ; ++i)
-            this.data.series.push([]);
+        for (let i = 0; i < seriesCnt; ++i) this.data.series.push([]);
+
         this.chart = new Chartist.Line('#chart', this.data, this.options);
+        this.ptr   = -1;
     },
-    addData: function (value) {
-        for (let i = 0 ; i < value.length; ++i) {
-            this.data.series[i].push(value[i]);
-            if (this.data.series[i].length > this.max_steps) {
-                this.data.series[i].shift();
-            }
+
+    /** Append without triggering a chart re-render. */
+    pushSilent: function (value) {
+        for (let i = 0; i < value.length; ++i) {
+            if (!this.data.series[i]) this.data.series[i] = [];
+            const s = this.data.series[i];
+            s.push(value[i]);
+            if (s.length > this.max_steps) s.shift();
         }
+    },
+
+    addData: function (value) {
+        if (!this.chart) return;
+        this.pushSilent(value);
         this.chart.update();
     },
-    clear: function() {
-        for (let i = 0 ; i < this.data.series.length ; ++i)
-            this.data.series[i] = [];
-    },
-    ptr: 0
+
+    clear: function () {
+        for (let i = 0; i < this.data.series.length; ++i) this.data.series[i] = [];
+        this.ptr = -1;
+    }
 };
 
-/**
- * Drag & drop file loading
- */
-function handleDroppedFiles(files) {
-    if (loading) return;
-    let roadnetFile = null, replayFile = null, chartFile = null;
-    for (let i = 0; i < files.length; ++i) {
-        let name = files[i].name.toLowerCase();
-        if (name.endsWith(".json")) roadnetFile = files[i];
-        else if (name.endsWith(".txt")) replayFile = files[i];
-        else if (name.endsWith(".csv") || name.endsWith(".log")) chartFile = files[i];
-    }
-    if (!roadnetFile || !replayFile) {
-        infoAppend("Drag & drop requires both a roadnet (.json) and replay (.txt) file");
-        return;
-    }
-    infoReset();
-    loading = true;
-    uploadFile(roadnetData, roadnetFile, function(){
-    uploadFile(replayData, replayFile, function(){
-        let after_update = function() {
-            infoAppend("drawing roadnet");
-            ready = false;
-            document.getElementById("guide").classList.add("d-none");
-            hideCanvas();
-            try {
-                simulation = JSON.parse(roadnetData[0]);
-            } catch (e) {
-                infoAppend("Parsing roadnet file failed");
-                loading = false;
-                return;
-            }
-            try {
-                logs = replayData[0].split('\n');
-                logs.pop();
-            } catch (e) {
-                infoAppend("Reading replay file failed");
-                loading = false;
-                return;
-            }
-            totalStep = logs.length;
-            showChart = !!chartFile;
-            if (showChart && chartFile) {
-                chartConainterDOM.classList.remove("d-none");
-                uploadFile(chartData, chartFile, function(){
-                    let chart_lines = chartData[0].split('\n');
-                    chartLog = [];
-                    for (let i = 0 ; i < totalStep ; ++i) {
-                        let step_data = chart_lines[i + 1].split(/[ \t]+/);
-                        chartLog.push([]);
-                        for (let j = 0; j < step_data.length; ++j) {
-                            chartLog[i].push(parseFloat(step_data[j]));
-                        }
-                    }
-                    chart.init(chart_lines[0], chartLog[0].length, totalStep);
-                    finishLoad();
-                });
-            } else {
-                chartConainterDOM.classList.add("d-none");
-                finishLoad();
-            }
-        };
-        after_update();
-    });});
-}
+/* =============================== bootstrap ============================= */
 
-function finishLoad() {
-    controls.paused = false;
-    cnt = 0;
-    debugMode = document.getElementById("debug-mode").checked;
-    loopEnabled = loopToggle.checked;
-    trailEnabled = trailToggle.checked;
-    prevPositions.clear();
-    selectedVehicleId = null;
-    searchTerm = "";
-    vehicleSearch.value = "";
-    trailPoints = [];
-    if (trailContainer) trailContainer.clear();
-    vehicleDetailsPanel.classList.add("d-none");
-    setTimeout(function () {
-        try {
-            drawRoadnet();
-        } catch (e) {
-            infoAppend("Drawing roadnet failed");
-            console.error(e.message);
-            loading = false;
-            return;
-        }
-        ready = true;
-        loading = false;
-        infoAppend("Start replaying");
-    }, 200);
-}
-
-['dragenter', 'dragover'].forEach(evt => {
-    nodeCanvas.addEventListener(evt, function(e) {
-        e.preventDefault();
-        e.stopPropagation();
-        dropZone.classList.add("drag-over");
-    }, false);
-});
-['dragleave', 'drop'].forEach(evt => {
-    nodeCanvas.addEventListener(evt, function(e) {
-        e.preventDefault();
-        e.stopPropagation();
-        dropZone.classList.remove("drag-over");
-    }, false);
-});
-nodeCanvas.addEventListener('drop', function(e) {
-    handleDroppedFiles(e.dataTransfer.files);
-}, false);
+initCanvas();
