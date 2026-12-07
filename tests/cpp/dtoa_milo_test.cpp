@@ -1,21 +1,31 @@
 // dtoa_milo_test.cpp
-
+//
 // Correctness suite for dtoa_milo.h + ftoa_milo.h + atof_milo.h.
-
+//
 // Run with:
 //     ./dtoa_milo_test
 //     ./dtoa_milo_test --gtest_filter='RoundTrip.FloatExhaustive'
+//     DTOA_MILO_SKIP_EXHAUSTIVE=1 ./dtoa_milo_test
 //
 // The exhaustive float round-trip is ~2^32 iterations; on a 2-core CI box
-// it takes ~40s in Release. Skip it in fast CI with the last form above.
+// it takes ~40s in Release. Skip it with either of the last two forms.
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iomanip>
+#include <iterator>
 #include <limits>
 #include <string>
 #include <vector>
+
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+#  include <charconv>
+#  define DTOA_MILO_HAVE_TO_CHARS 1
+#else
+#  define DTOA_MILO_HAVE_TO_CHARS 0
+#endif
 
 #include <gtest/gtest.h>
 
@@ -24,6 +34,12 @@
 #include "atof_milo.h"
 
 namespace {
+
+constexpr std::uint64_t kDoubleSignBit = 0x8000'0000'0000'0000ULL;
+
+// ---------------------------------------------------------------------------
+// Formatting / parsing / bit-cast helpers.
+// ---------------------------------------------------------------------------
 
 std::string formatDouble(double x) {
     char buf[64];
@@ -40,67 +56,43 @@ std::string formatFloat(float x) {
 std::string formatDoubleFromBits(std::uint64_t bits) {
     double x;
     std::memcpy(&x, &bits, 8);
-    char buf[64];
-    dtoa_milo(x, buf);
-    return std::string(buf);
+    return formatDouble(x);
 }
 
-double parseDouble(const std::string& s) {
-    return atof_milo(s.c_str());
-}
+double parseDouble(const std::string& s) { return atof_milo(s.c_str()); }
+float  parseFloat (const std::string& s) { return static_cast<float>(atof_milo(s.c_str())); }
 
-float parseFloat(const std::string& s) {
-    return static_cast<float>(atof_milo(s.c_str()));
-}
+std::uint64_t doubleBits(double x) { std::uint64_t u; std::memcpy(&u, &x, 8); return u; }
+std::uint32_t floatBits (float  x) { std::uint32_t u; std::memcpy(&u, &x, 4); return u; }
 
-std::uint64_t doubleBits(double x) {
-    std::uint64_t u;
-    std::memcpy(&u, &x, 8);
-    return u;
-}
+double doubleFromBits(std::uint64_t u) { double x; std::memcpy(&x, &u, 8); return x; }
+float  floatFromBits (std::uint32_t u) { float  x; std::memcpy(&x, &u, 4); return x; }
 
-std::uint32_t floatBits(float x) {
-    std::uint32_t u;
-    std::memcpy(&u, &x, 4);
-    return u;
-}
+bool sameBits(double a, double b) { return doubleBits(a) == doubleBits(b); }
+bool sameBits(float  a, float  b) { return floatBits(a)  == floatBits(b);  }
 
-bool sameBits(double a, double b) {
-    return doubleBits(a) == doubleBits(b);
-}
-
-bool sameBits(float a, float b) {
-    return floatBits(a) == floatBits(b);
-}
-
-double doubleFromBits(std::uint64_t bits) {
-    double x;
-    std::memcpy(&x, &bits, 8);
-    return x;
-}
-
-float floatFromBits(std::uint32_t bits) {
-    float x;
-    std::memcpy(&x, &bits, 4);
-    return x;
-}
-
+// ---------------------------------------------------------------------------
+// Boundary-case tables.  Each entry pins the *shortest round-tripping string*
+// for a specific bit pattern so a regression in the Grisu/Prettify rounding
+// path is caught immediately with a human-readable label.
+// ---------------------------------------------------------------------------
 
 struct BoundaryCase {
     std::uint64_t bits;
-    const char*   shortest;
-    const char*   label;
+    std::string   shortest;
+    std::string   label;
 };
 
 struct BoundaryGroup {
     const char*         name;
     const BoundaryCase* cases;
     std::size_t         count;
+    bool                alsoNegatives;   // run the same checks on -x
 };
 
-}  
-
-namespace {
+BoundaryCase negate(const BoundaryCase& c) {
+    return { c.bits | kDoubleSignBit, "-" + c.shortest, "-" + c.label };
+}
 
 const BoundaryCase kHistory0925[] = {
     {0x3FB7A0A3D70A3D6BULL, "0.09249999999999999", "0.0925 -6 ulp"},
@@ -117,48 +109,6 @@ const BoundaryCase kHistory0925[] = {
     {0x3FB7A0A3D70A3D76ULL, "0.09250000000000001", "0.0925 +5 ulp"},
     {0x3FB7A0A3D70A3D77ULL, "0.09250000000000002", "0.0925 +6 ulp"},
 };
-
-}  // namespace
-
-TEST(History, ZeroZeroNineTwoFive) {
-    EXPECT_EQ(formatDouble(0.0925), "0.0925")
-        << "0.0925 must round-trip to its shortest representation "
-           "'0.0925', not a longer expansion. If this fails, the rounding "
-           "path in GrisuRound or Prettify has regressed.";
-}
-
-TEST(History, ZeroZeroNineTwoFiveRoundTrip) {
-    EXPECT_TRUE(sameBits(parseDouble(formatDouble(0.0925)), 0.0925))
-        << "atof_milo(dtoa_milo(0.0925)) != 0.0925 — the parse path "
-           "cannot recover the exact double from its own output.";
-}
-
-TEST(History, ZeroZeroNineTwoFiveNeighbours) {
-    for (const auto& c : kHistory0925) {
-        SCOPED_TRACE(c.label);
-        const std::string formatted = formatDoubleFromBits(c.bits);
-        EXPECT_EQ(formatted, c.shortest)
-            << "bits=0x" << std::hex << c.bits << std::dec;
-        EXPECT_TRUE(sameBits(parseDouble(formatted), doubleFromBits(c.bits)))
-            << "round-trip failed for " << c.label;
-    }
-}
-
-TEST(History, ZeroZeroNineTwoFiveMonotonic) {
-    double prev = std::numeric_limits<double>::quiet_NaN();
-    for (const auto& c : kHistory0925) {
-        SCOPED_TRACE(c.label);
-        const double parsed = parseDouble(formatDoubleFromBits(c.bits));
-        if (!std::isnan(prev)) {
-            EXPECT_GT(parsed, prev)
-                << "non-monotonic at " << c.label;
-        }
-        prev = parsed;
-    }
-}
-
-
-namespace {
 
 const BoundaryCase kBoundary0_1[] = {
     {0x3FB9999999999994ULL, "0.09999999999999999", "0.1 -6 ulp"},
@@ -273,89 +223,148 @@ const BoundaryCase kBoundary1e_10[] = {
 };
 
 const BoundaryGroup kBoundaryGroups[] = {
-    {"0.1",   kBoundary0_1,       sizeof(kBoundary0_1)       / sizeof(BoundaryCase)},
-    {"0.2",   kBoundary0_2,       sizeof(kBoundary0_2)       / sizeof(BoundaryCase)},
-    {"0.3",   kBoundary0_3,       sizeof(kBoundary0_3)       / sizeof(BoundaryCase)},
-    {"1/3",   kBoundaryThird,     sizeof(kBoundaryThird)     / sizeof(BoundaryCase)},
-    {"2/3",   kBoundaryTwoThirds, sizeof(kBoundaryTwoThirds) / sizeof(BoundaryCase)},
-    {"1e-5",  kBoundary1e_5,      sizeof(kBoundary1e_5)      / sizeof(BoundaryCase)},
-    {"1e-10", kBoundary1e_10,     sizeof(kBoundary1e_10)     / sizeof(BoundaryCase)},
+    {"0.1",   kBoundary0_1,       std::size(kBoundary0_1),       true},
+    {"0.2",   kBoundary0_2,       std::size(kBoundary0_2),       true},
+    {"0.3",   kBoundary0_3,       std::size(kBoundary0_3),       true},
+    {"1/3",   kBoundaryThird,     std::size(kBoundaryThird),     true},
+    {"2/3",   kBoundaryTwoThirds, std::size(kBoundaryTwoThirds), true},
+    {"1e-5",  kBoundary1e_5,      std::size(kBoundary1e_5),      true},
+    {"1e-10", kBoundary1e_10,     std::size(kBoundary1e_10),     true},
 };
 
-}  // namespace
+// ---------------------------------------------------------------------------
+// Reusable per-case checks.  Free functions so the same logic is used by the
+// positive cases and their sign-mirrored twins.
+// ---------------------------------------------------------------------------
 
-TEST(History, MoreBoundaries) {
-    for (const auto& group : kBoundaryGroups) {
-        SCOPED_TRACE(std::string("boundary group: ") + group.name);
-        for (std::size_t i = 0; i < group.count; i++) {
-            const BoundaryCase& c = group.cases[i];
-            SCOPED_TRACE(c.label);
-            const std::string formatted = formatDoubleFromBits(c.bits);
-            EXPECT_EQ(formatted, c.shortest)
-                << "dtoa_milo(" << group.name << " neighbour, bits=0x"
-                << std::hex << c.bits << std::dec
-                << ") = '" << formatted << "', expected '"
-                << c.shortest << "'";
+void expectFormatted(const BoundaryCase& c) {
+    SCOPED_TRACE(c.label);
+    EXPECT_EQ(formatDoubleFromBits(c.bits), c.shortest)
+        << "bits=0x" << std::hex << c.bits << std::dec;
+}
+
+void expectRoundTrip(const BoundaryCase& c) {
+    SCOPED_TRACE(c.label);
+    const std::string s = formatDoubleFromBits(c.bits);
+    EXPECT_EQ(doubleBits(parseDouble(s)), c.bits)
+        << "formatted as '" << s << "'";
+}
+
+// For positive groups: values must ascend.  For negative groups: they must
+// descend (since more-negative magnitudes come first in the source table).
+void expectMonotonicDouble(const BoundaryCase* cases, std::size_t n,
+                           bool negatives) {
+    double prev = 0.0;
+    for (std::size_t i = 0; i < n; i++) {
+        SCOPED_TRACE(cases[i].label);
+        const std::uint64_t bits =
+            negatives ? (cases[i].bits | kDoubleSignBit) : cases[i].bits;
+        const double v = parseDouble(formatDoubleFromBits(bits));
+        if (i > 0) {
+            if (negatives) {
+                EXPECT_LT(v, prev) << "non-monotonic at index " << i;
+            } else {
+                EXPECT_GT(v, prev) << "non-monotonic at index " << i;
+            }
+        }
+        prev = v;
+    }
+}
+
+void checkGroup(const BoundaryGroup& g) {
+    SCOPED_TRACE(std::string("group: ") + g.name);
+    for (std::size_t i = 0; i < g.count; i++) {
+        expectFormatted (g.cases[i]);
+        expectRoundTrip(g.cases[i]);
+        if (g.alsoNegatives) {
+            const BoundaryCase n = negate(g.cases[i]);
+            expectFormatted (n);
+            expectRoundTrip(n);
         }
     }
 }
 
+}  // namespace
+
+// ===========================================================================
+// History tests: the 0.0925 regression that motivated this suite.
+// ===========================================================================
+
+TEST(History, ZeroZeroNineTwoFive) {
+    expectFormatted({doubleBits(0.0925), "0.0925", "0.0925 (exact double)"});
+}
+
+TEST(History, ZeroZeroNineTwoFiveRoundTrip) {
+    expectRoundTrip({doubleBits(0.0925), "0.0925", "0.0925 (exact double)"});
+}
+
+TEST(History, ZeroZeroNineTwoFiveNeighbours) {
+    for (const auto& c : kHistory0925) {
+        expectFormatted(c);
+        expectRoundTrip(c);
+    }
+}
+
+TEST(History, ZeroZeroNineTwoFiveMonotonic) {
+    expectMonotonicDouble(kHistory0925, std::size(kHistory0925), false);
+}
+
+// ===========================================================================
+// Boundary tables (positive + sign-mirrored negatives).
+// ===========================================================================
+
+TEST(History, MoreBoundaries) {
+    for (const auto& g : kBoundaryGroups) checkGroup(g);
+}
+
 TEST(History, MoreBoundariesRoundTrip) {
-    for (const auto& group : kBoundaryGroups) {
-        SCOPED_TRACE(std::string("boundary group: ") + group.name);
-        for (std::size_t i = 0; i < group.count; i++) {
-            const BoundaryCase& c = group.cases[i];
-            SCOPED_TRACE(c.label);
-            const std::string formatted = formatDoubleFromBits(c.bits);
-            const std::uint64_t parsedBits =
-                doubleBits(parseDouble(formatted));
-            EXPECT_EQ(parsedBits, c.bits)
-                << "round-trip of " << group.name << " neighbour (bits=0x"
-                << std::hex << c.bits << std::dec
-                << ") via '" << formatted << "' failed: parsed bits=0x"
-                << std::hex << parsedBits << std::dec;
+    // Round-trip is checked inside checkGroup; re-running here is deliberate
+    // so the test name reports the failure category explicitly.
+    for (const auto& g : kBoundaryGroups) {
+        SCOPED_TRACE(std::string("group: ") + g.name);
+        for (std::size_t i = 0; i < g.count; i++) {
+            expectRoundTrip(g.cases[i]);
+            if (g.alsoNegatives) expectRoundTrip(negate(g.cases[i]));
         }
     }
 }
 
 TEST(History, MoreBoundariesMonotonic) {
-    for (const auto& group : kBoundaryGroups) {
-        SCOPED_TRACE(std::string("boundary group: ") + group.name);
-        double prev = std::numeric_limits<double>::quiet_NaN();
-        for (std::size_t i = 0; i < group.count; i++) {
-            const BoundaryCase& c = group.cases[i];
-            SCOPED_TRACE(c.label);
-            const double parsed = parseDouble(formatDoubleFromBits(c.bits));
-            if (!std::isnan(prev)) {
-                EXPECT_GT(parsed, prev)
-                    << "non-monotonic at " << group.name << " ULP " << i
-                    << ": prev=" << std::setprecision(17) << prev
-                    << " current=" << parsed;
-            }
-            prev = parsed;
-        }
+    for (const auto& g : kBoundaryGroups) {
+        SCOPED_TRACE(std::string("group: ") + g.name);
+        expectMonotonicDouble(g.cases, g.count, /*negatives=*/false);
+        if (g.alsoNegatives)
+            expectMonotonicDouble(g.cases, g.count, /*negatives=*/true);
     }
 }
 
+// ===========================================================================
+// Determinism.
+// ===========================================================================
 
 TEST(Determinism, SameInputSameString) {
     const std::vector<double> inputs = {
         0.0, -0.0, 1.0, -1.0,
         0.0925, -0.0925,
         3.141592653589793, -3.141592653589793,
-        1e-308, 1e308,
+        1e-308, 1e308, 1e-320,
         std::numeric_limits<double>::denorm_min(),
         std::numeric_limits<double>::max(),
+        std::numeric_limits<double>::lowest(),
+        std::numeric_limits<double>::min(),
     };
     for (double x : inputs) {
         const std::string a = formatDouble(x);
-        const std::string b = formatDouble(x);
-        const std::string c = formatDouble(x);
-        EXPECT_EQ(a, b);
-        EXPECT_EQ(b, c);
+        for (int k = 0; k < 5; k++) {
+            EXPECT_EQ(formatDouble(x), a)
+                << "x=" << std::setprecision(17) << x;
+        }
     }
 }
 
+// ===========================================================================
+// Round-trip fuzz + special values.
+// ===========================================================================
 
 TEST(RoundTrip, DoublePowersOfTen) {
     for (int exp = -307; exp <= 308; exp++) {
@@ -397,8 +406,33 @@ TEST(RoundTrip, DoubleRandomSample) {
     }
 }
 
+TEST(RoundTrip, SignedZeroIsPreserved) {
+    const std::string sp = formatDouble( 0.0);
+    const std::string sn = formatDouble(-0.0);
+    EXPECT_TRUE (sameBits(parseDouble(sp),  0.0)) << "got '" << sp << "'";
+    EXPECT_TRUE (sameBits(parseDouble(sn), -0.0)) << "got '" << sn << "'";
+    EXPECT_NE(sp, sn) << "positive and negative zero formatted identically";
+    EXPECT_EQ(sn.front(), '-') << "negative zero must carry a '-' sign";
+}
+
+TEST(RoundTrip, DoubleFiniteExtremes) {
+    const std::vector<double> samples = {
+        std::numeric_limits<double>::min(),
+        std::numeric_limits<double>::denorm_min(),
+        -std::numeric_limits<double>::denorm_min(),
+        std::numeric_limits<double>::max(),
+        std::numeric_limits<double>::lowest(),
+    };
+    for (double x : samples) {
+        EXPECT_TRUE(sameBits(parseDouble(formatDouble(x)), x))
+            << "x=" << std::setprecision(17) << x;
+    }
+}
 
 TEST(RoundTrip, FloatExhaustive) {
+    if (std::getenv("DTOA_MILO_SKIP_EXHAUSTIVE")) {
+        GTEST_SKIP() << "DTOA_MILO_SKIP_EXHAUSTIVE is set";
+    }
     // Every non-negative finite float (NaN and inf are skipped; the
     // formatter asserts on them). ~40s on a 2-core CI box.
     for (std::uint32_t bits = 0; bits < 0x7F800000u; bits++) {
@@ -423,12 +457,16 @@ TEST(RoundTrip, FloatExhaustive) {
     }
 }
 
+// ===========================================================================
+// Cross-format consistency.
+// ===========================================================================
 
 TEST(CrossFormat, FloatMatchesWidenedDouble) {
     const std::vector<float> samples = {
         0.0f, -0.0f, 1.0f, -1.0f,
         0.0925f, -0.0925f,
-        3.14159265f, 2.71828f,
+        3.14159265f, -3.14159265f,
+        2.71828f,
         1e-38f, 1e38f,
         std::numeric_limits<float>::denorm_min(),
         std::numeric_limits<float>::max(),
@@ -442,3 +480,67 @@ TEST(CrossFormat, FloatMatchesWidenedDouble) {
             << ", widened double formatted as " << asDouble;
     }
 }
+
+TEST(CrossFormat, SignSymmetry) {
+    // For non-zero f, formatFloat(-f) must be "-" + formatFloat(f).
+    // (The -0.0 case is handled separately by SignedZeroIsPreserved.)
+    const std::vector<float> samples = {
+        0.0925f, 3.14159265f, 1e-38f, 1e38f,
+        std::numeric_limits<float>::max(),
+        std::numeric_limits<float>::denorm_min(),
+    };
+    for (float f : samples) {
+        if (!std::isfinite(f) || f == 0.0f) continue;
+        EXPECT_EQ(formatFloat(-f), "-" + formatFloat(f));
+    }
+}
+
+// ===========================================================================
+// atof_milo interop with std::to_chars (independent shortest-string oracle).
+// ===========================================================================
+
+#if DTOA_MILO_HAVE_TO_CHARS
+
+TEST(CrossFormat, AtofParsesStdShortestOutput) {
+    std::uint64_t state = 0xC0FFEE123456789ULL;
+    auto next = [&state]() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        return state;
+    };
+    for (int i = 0; i < 100'000; i++) {
+        const double x = doubleFromBits(next());
+        if (!std::isfinite(x)) continue;
+        char buf[64];
+        auto r = std::to_chars(buf, buf + sizeof(buf), x);
+        ASSERT_EQ(r.ec, std::errc{});
+        const std::string s(buf, r.ptr);
+        EXPECT_TRUE(sameBits(parseDouble(s), x))
+            << "atof_milo(std::to_chars output) failed: x="
+            << std::setprecision(17) << x << " s='" << s << "'";
+    }
+}
+
+TEST(Shortest, LengthNeverExceedsStdToChars) {
+    // Both dtoa_milo and std::to_chars emit a shortest round-tripping string.
+    // They may differ in style ("1e+20" vs "1e20", "e+05" vs "e5") so allow
+    // a couple of extra chars.  If dtoa_milo's output is significantly longer
+    // than std::to_chars' for the same value, it is not shortest.
+    for (const auto& g : kBoundaryGroups) {
+        SCOPED_TRACE(std::string("group: ") + g.name);
+        for (std::size_t i = 0; i < g.count; i++) {
+            const auto& c = g.cases[i];
+            SCOPED_TRACE(c.label);
+            char buf[64];
+            auto r = std::to_chars(buf, buf + sizeof(buf), doubleFromBits(c.bits));
+            ASSERT_EQ(r.ec, std::errc{});
+            const std::string stdStr(buf, r.ptr);
+            const std::string ourStr = formatDoubleFromBits(c.bits);
+            EXPECT_LE(ourStr.size(), stdStr.size() + 2)
+                << "dtoa_milo='" << ourStr << "' std::to_chars='" << stdStr << "'";
+        }
+    }
+}
+
+#endif  // DTOA_MILO_HAVE_TO_CHARS
