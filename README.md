@@ -1,14 +1,9 @@
-# CityFlow-branch
+# CityFlow
 
-**CityFlow-branch** is a fork of the [CityFlow traffic simulator](https://github.com/cityflow-project/CityFlow) that combines the CityFlow simulation engine with additional Python modules for traffic-signal experimentation, scenario evaluation, synthetic dataset generation, and stress testing.
+This fork of the [CityFlow traffic simulator](https://github.com/cityflow-project/CityFlow) combines the simulation engine with experimental tools for traffic-signal control, scenario evaluation, synthetic data generation, and stress testing. This README describes functionality present in the repository; experimental modules should not be assumed to be validated or production-ready.
 
-This README documents the functionality currently implemented in the repository. It focuses on the existing codebase rather than presenting future research proposals or unimplemented roadmap items.
-
-**Repository:**  
-https://github.com/210041258/CityFlow-branch
-
-**Feature package:**  
-https://github.com/210041258/CityFlow-branch/tree/master/cityflow_features
+- **Repository:** [210041258/CityFlow](https://github.com/210041258/CityFlow)
+- **Feature package:** [`cityflow_features/`](https://github.com/210041258/CityFlow/tree/master/cityflow_features)
 
 
 # Implemented Simulator and Tooling
