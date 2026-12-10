@@ -43,7 +43,7 @@ The repository also contains browser-based replay and traffic-visualization util
 
 ---
 
-# Traffic-Signal Feature Package
+# Traffic-Signal Control and Research Tools
 
 The `cityflow_features/` directory contains Python modules for traffic-signal experimentation, simulation, evaluation, and control.
 
