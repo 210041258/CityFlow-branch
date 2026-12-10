@@ -21,6 +21,7 @@ Key components include:
 
 - `CMakeLists.txt` — native C++ build configuration.
 - `setup.py` — Python package installation.
+- `build.bat` — Windows build and installation helper.
 - `Dockerfile` — containerized build path.
 - `HOW_TO_RUN.md` — installation and usage instructions.
 - `src/` — core simulation-engine implementation.
@@ -315,8 +316,25 @@ Functionality includes:
 
 ## Install the Python Package
 
+On Linux or macOS, install into the active Python environment with:
+
 ```bash
-pip install .
+python -m pip install .
+```
+
+To cap native compilation at four jobs, set `MAX_JOBS`:
+
+```bash
+MAX_JOBS=4 python -m pip install .
+```
+
+On Windows, install Visual Studio C++ Build Tools, then run `build.bat` from
+the repository. It installs into the Python environment selected by `PATH`.
+To limit compilation:
+
+```bat
+set MAX_JOBS=4
+build.bat
 ```
 
 ---
