@@ -88,13 +88,24 @@ class CMakeBuild(build_ext):
                 f'-DCMAKE_LIBRARY_OUTPUT_DIRECTORY_{cfg.upper()}={extdir}'
             )
 
-            machine = platform.machine().lower()
-            if machine in ('amd64', 'x86_64'):
-                cmake_args += ['-A', 'x64']
-            elif machine in ('arm64', 'aarch64'):
-                cmake_args += ['-A', 'ARM64']
-
-            build_args += ['--', '/m']
+            generator = os.environ.get('CMAKE_GENERATOR')
+            if generator is None or generator.startswith('Visual Studio'):
+                if not os.environ.get('CMAKE_GENERATOR_PLATFORM'):
+                    architectures = {
+                        'amd64': 'x64',
+                        'x86_64': 'x64',
+                        'x86': 'Win32',
+                        'i386': 'Win32',
+                        'i686': 'Win32',
+                        'arm64': 'ARM64',
+                        'aarch64': 'ARM64',
+                        'arm': 'ARM',
+                        'armv7l': 'ARM',
+                    }
+                    architecture = architectures.get(platform.machine().lower())
+                    if architecture:
+                        cmake_args += ['-A', architecture]
+                build_args += ['--', '/m']
         else:
             cmake_args += [f'-DCMAKE_BUILD_TYPE={cfg}']
 
