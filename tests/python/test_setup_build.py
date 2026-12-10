@@ -45,6 +45,17 @@ def test_windows_ninja_honors_max_jobs_without_visual_studio_flags(tmp_path):
     assert build_call[-2:] == ['--parallel', '3']
 
 
+def test_windows_uses_native_parallelism_when_max_jobs_is_unset(tmp_path):
+    _, build_call = _build_calls(
+        tmp_path,
+        system='Windows',
+        machine='AMD64',
+        environment={'CMAKE_GENERATOR': 'Ninja'},
+    )
+
+    assert build_call[-1] == '--parallel'
+
+
 def test_windows_rejects_non_positive_max_jobs(tmp_path):
     command_class = SETUP_NAMESPACE['CMakeBuild']
     extension_class = SETUP_NAMESPACE['CMakeExtension']
