@@ -421,9 +421,10 @@ The distinction between **implemented functionality**, **experimental models**, 
 
 ## Related Resources
 
-- **CityFlow project:** https://github.com/cityflow-project/CityFlow
-- **This fork:** https://github.com/210041258/CityFlow-branch
-- **`cityflow_features/`:** https://github.com/210041258/CityFlow-branch/tree/master/cityflow_features
-- **Dataset generator:** `cityflow_features/dataset_/api_generator_v3.py`
+- [Upstream CityFlow project](https://github.com/cityflow-project/CityFlow)
+- [This repository](https://github.com/210041258/CityFlow)
+- [Traffic-signal tools](https://github.com/210041258/CityFlow/tree/master/cityflow_features)
+- [Build and usage instructions](HOW_TO_RUN.md)
+- [Synthetic dataset generator](cityflow_features/dataset_/api_generator_v3.py)
 
 ---
