@@ -54,6 +54,17 @@ set to a positive integer. For example, to limit the build to four jobs:
 MAX_JOBS=4 python -m pip install .
 ```
 
+**Windows**
+
+Install Python with pip and Visual Studio Build Tools with the C++ workload,
+then run `build.bat` from the repository. The script installs CityFlow into
+the Python environment selected by `PATH`. To limit compilation, set
+`MAX_JOBS` before running it:
+```bat
+set MAX_JOBS=4
+build.bat
+```
+
 **4. Verify installation**
 ```bash
 python3 -c "import cityflow; print('CityFlow installed successfully!')"
