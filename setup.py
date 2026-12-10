@@ -82,6 +82,14 @@ class CMakeBuild(build_ext):
             'Debug' if self.debug else 'Release',
         )
         build_args = ['--config', cfg]
+        jobs = os.environ.get('MAX_JOBS') or getattr(self, 'parallel', None)
+        if jobs:
+            try:
+                jobs = int(jobs)
+            except (TypeError, ValueError) as error:
+                raise RuntimeError('MAX_JOBS must be a positive integer.') from error
+            if jobs < 1:
+                raise RuntimeError('MAX_JOBS must be a positive integer.')
 
         if platform.system() == 'Windows':
             cmake_args.append(
@@ -105,18 +113,14 @@ class CMakeBuild(build_ext):
                     architecture = architectures.get(platform.machine().lower())
                     if architecture:
                         cmake_args += ['-A', architecture]
-                build_args += ['--', '/m']
+
+            build_args += ['--parallel']
+            if jobs:
+                build_args.append(str(jobs))
         else:
             cmake_args += [f'-DCMAKE_BUILD_TYPE={cfg}']
 
-            jobs = os.environ.get('MAX_JOBS') or getattr(self, 'parallel', None)
             if jobs:
-                try:
-                    jobs = int(jobs)
-                except (TypeError, ValueError) as error:
-                    raise RuntimeError('MAX_JOBS must be a positive integer.') from error
-                if jobs < 1:
-                    raise RuntimeError('MAX_JOBS must be a positive integer.')
                 build_args += ['--', f'-j{jobs}']
 
         build_temp = Path(self.build_temp) / ext.name.replace('.', '-')
