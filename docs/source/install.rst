@@ -53,6 +53,13 @@ CityFlow has little dependencies, so building from source is not scary.
     
     pip install .
 
+To limit the number of parallel compile jobs on Unix, set ``MAX_JOBS`` to a
+positive integer. If it is unset, CMake uses the native build tool's default:
+
+.. code-block:: shell
+
+    MAX_JOBS=4 python -m pip install .
+
 5. Wait for installation to complete and CityFlow should be successfully installed.
 
 .. code-block:: python

@@ -48,6 +48,12 @@ This command will:
 - Compile the C++ extension module
 - Install the Python package
 
+On Unix, CMake uses the build tool's default parallelism unless `MAX_JOBS` is
+set to a positive integer. For example, to limit the build to four jobs:
+```bash
+MAX_JOBS=4 python -m pip install .
+```
+
 **4. Verify installation**
 ```bash
 python3 -c "import cityflow; print('CityFlow installed successfully!')"
