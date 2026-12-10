@@ -32,17 +32,18 @@ def _build_calls(tmp_path, *, system, machine, environment):
     return calls
 
 
-def test_windows_ninja_honors_max_jobs_without_visual_studio_flags(tmp_path):
+@pytest.mark.parametrize('jobs', [3, 192])
+def test_windows_ninja_honors_max_jobs_without_visual_studio_flags(tmp_path, jobs):
     configure_call, build_call = _build_calls(
         tmp_path,
         system='Windows',
         machine='AMD64',
-        environment={'CMAKE_GENERATOR': 'Ninja', 'MAX_JOBS': '3'},
+        environment={'CMAKE_GENERATOR': 'Ninja', 'MAX_JOBS': str(jobs)},
     )
 
     assert '-A' not in configure_call
     assert '/m' not in build_call
-    assert build_call[-2:] == ['--parallel', '3']
+    assert build_call[-2:] == ['--parallel', str(jobs)]
 
 
 def test_windows_uses_native_parallelism_when_max_jobs_is_unset(tmp_path):
