@@ -1,0 +1,5 @@
+include CMakeLists.txt
+include README.md
+recursive-include src *.cpp *.h CMakeLists.txt
+recursive-include extern/pybind11 *
+recursive-include extern/rapidjson *

@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=77", "wheel", "cmake>=3.18", "ninja"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "CityFlow"
+version = "0.1"
+description = "CityFlow: A Multi-Agent Reinforcement Learning Environment for Large Scale City Traffic Scenario"
+readme = "README.md"
+requires-python = ">=3.7"
+license = { text = "Apache-2.0" }
+authors = [
+  { name = "Huichu Zhang", email = "zhc@apex.sjtu.edu.cn" },
+]
+keywords = ["traffic", "simulation", "reinforcement-learning", "multi-agent", "city"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: C++",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: MacOS",
+  "Operating System :: Microsoft :: Windows",
+  "Intended Audience :: Science/Research",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "numpy", "pandas"]
+examples = ["numpy", "pandas"]
+
+[project.urls]
+Homepage = "https://github.com/cityflow-project/CityFlow"
+Source = "https://github.com/cityflow-project/CityFlow"
+Issues = "https://github.com/cityflow-project/CityFlow/issues"
+
+[tool.setuptools]
+py-modules = []

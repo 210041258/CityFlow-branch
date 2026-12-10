@@ -1,54 +1,62 @@
 import os
-import re
-import sys
 import platform
+import re
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
-from setuptools import setup, Extension
+from setuptools import Extension, setup
 from setuptools.command.build_ext import build_ext
 
-def _version_tuple(s):
-    """Convert 'X.Y.Z' (or 'X.Y.Z-rc1') into a comparable tuple.
 
-    Example: '3.21.0' -> (3, 21, 0)
-             '3.21.0-rc1' -> (3, 21, 0, 'rc1')
-    """
-    return tuple(int(p) if p.isdigit() else p for p in re.split(r'[._\-]', s))
+def _version_tuple(value):
+    """Convert a dotted version string into a comparable integer tuple."""
+    return tuple(int(part) for part in re.findall(r'\d+', value))
+
+
 def _parse_cmake_version(raw_bytes):
     """Extract a version tuple from `cmake --version` output."""
-    m = re.search(rb'version\s*([\d.]+)', raw_bytes)
-    return _version_tuple(m.group(1).decode()) if m else (0,)
-
+    match = re.search(
+        rb'version\s*([0-9]+(?:\.[0-9]+)+)',
+        raw_bytes,
+        re.IGNORECASE,
+    )
+    return _version_tuple(match.group(1).decode()) if match else (0,)
 
 
 class CMakeExtension(Extension):
     """A setuptools Extension whose build is delegated to CMake."""
+
     def __init__(self, name, sourcedir='', target='cityflow'):
-        Extension.__init__(self, name, sources=[])
+        super().__init__(name, sources=[])
         self.sourcedir = os.path.abspath(sourcedir or '.')
-        self.target    = target
+        self.target = target
 
 
 class CMakeBuild(build_ext):
     def run(self):
-        try:
-            out = subprocess.check_output(
-                ['cmake', '--version'],
-                stderr=subprocess.STDOUT,
-            )
-        except (OSError, subprocess.CalledProcessError):
+        cmake = shutil.which('cmake')
+        if cmake is None:
             raise RuntimeError(
-                "CMake must be installed to build the following extensions: "
-                + ", ".join(e.name for e in self.extensions)
+                'CMake must be installed to build the following extensions: '
+                + ', '.join(ext.name for ext in self.extensions)
             )
 
-        cmake_version = _parse_cmake_version(out)
-        min_required  = (3, 12, 0) if platform.system() == "Windows" else (3, 5, 0)
-        if cmake_version < min_required:
+        try:
+            output = subprocess.check_output(
+                [cmake, '--version'],
+                stderr=subprocess.STDOUT,
+            )
+        except subprocess.CalledProcessError as error:
+            raise RuntimeError('Could not determine the CMake version.') from error
+
+        cmake_version = _parse_cmake_version(output)
+        minimum = (3, 12, 0) if platform.system() == 'Windows' else (3, 5, 0)
+        if cmake_version < minimum:
             raise RuntimeError(
-                "CMake >= {} is required (found {}).".format(
-                    '.'.join(map(str, min_required)),
+                'CMake >= {} is required (found {}).'.format(
+                    '.'.join(map(str, minimum)),
                     '.'.join(map(str, cmake_version)),
                 )
             )
@@ -58,22 +66,27 @@ class CMakeBuild(build_ext):
 
     def build_extension(self, ext):
         ext_fullpath = Path(self.get_ext_fullpath(ext.name)).resolve()
-        extdir       = ext_fullpath.parent
-
+        extdir = ext_fullpath.parent
+        extdir.mkdir(parents=True, exist_ok=True)
 
         cmake_args = [
             f'-DCMAKE_LIBRARY_OUTPUT_DIRECTORY={extdir}',
             f'-DPYTHON_EXECUTABLE={sys.executable}',
+            f'-DPython_EXECUTABLE={sys.executable}',
             f'-DVERSION={self.distribution.get_version()}',
             '-DCMAKE_EXPORT_COMPILE_COMMANDS=ON',
         ]
 
-        cfg = os.environ.get('CMAKE_BUILD_TYPE',
-                             'Debug' if self.debug else 'Release')
+        cfg = os.environ.get(
+            'CMAKE_BUILD_TYPE',
+            'Debug' if self.debug else 'Release',
+        )
         build_args = ['--config', cfg]
 
-        if platform.system() == "Windows":
-            cmake_args.append(f'-DCMAKE_LIBRARY_OUTPUT_DIRECTORY_{cfg.upper()}={extdir}')
+        if platform.system() == 'Windows':
+            cmake_args.append(
+                f'-DCMAKE_LIBRARY_OUTPUT_DIRECTORY_{cfg.upper()}={extdir}'
+            )
 
             machine = platform.machine().lower()
             if machine in ('amd64', 'x86_64'):
@@ -87,9 +100,15 @@ class CMakeBuild(build_ext):
 
             jobs = os.environ.get('MAX_JOBS') or getattr(self, 'parallel', None)
             if jobs:
+                try:
+                    jobs = int(jobs)
+                except (TypeError, ValueError) as error:
+                    raise RuntimeError('MAX_JOBS must be a positive integer.') from error
+                if jobs < 1:
+                    raise RuntimeError('MAX_JOBS must be a positive integer.')
                 build_args += ['--', f'-j{jobs}']
 
-        build_temp = Path(self.build_temp)
+        build_temp = Path(self.build_temp) / ext.name.replace('.', '-')
         build_temp.mkdir(parents=True, exist_ok=True)
 
         env = os.environ.copy()
@@ -97,56 +116,23 @@ class CMakeBuild(build_ext):
         try:
             subprocess.check_call(
                 ['cmake', ext.sourcedir] + cmake_args,
-                cwd=str(build_temp), env=env,
+                cwd=str(build_temp),
+                env=env,
             )
             subprocess.check_call(
                 ['cmake', '--build', '.', '--target', ext.target] + build_args,
-                cwd=str(build_temp), env=env,
+                cwd=str(build_temp),
+                env=env,
             )
-        except subprocess.CalledProcessError as e:
+        except subprocess.CalledProcessError as error:
             raise RuntimeError(
-                f"CMake build of '{ext.name}' failed (exit {e.returncode}). "
-                f"See {build_temp} for the full log."
-            ) from e
-
-
-
-here = Path(__file__).parent.resolve()
-long_description = ''
-for name in ('README.md', 'README.rst', 'README.txt', 'README'):
-    p = here / name
-    if p.exists():
-        long_description = p.read_text(encoding='utf-8')
-        break
+                f"CMake build of '{ext.name}' failed (exit {error.returncode}). "
+                f'See {build_temp} for the full log.'
+            ) from error
 
 
 setup(
-    name                 = 'CityFlow',
-    version              = '0.1',
-    author               = 'Huichu Zhang',
-    author_email         = 'zhc@apex.sjtu.edu.cn',
-    description          = ('CityFlow: A Multi-Agent Reinforcement Learning '
-                            'Environment for Large Scale City Traffic Scenario'),
-    long_description     = long_description,
-    long_description_content_type = 'text/markdown',
-    url                  = 'https://github.com/cityflow-project/CityFlow',
-    license              = 'Apache-2.0',
-    python_requires      = '>=3.7',
-    install_requires     = [],
-    ext_modules          = [CMakeExtension('cityflow')],
-    cmdclass             = dict(build_ext=CMakeBuild),
-    zip_safe             = False,
-    classifiers          = [
-        'Programming Language :: Python :: 3',
-        'Programming Language :: Python :: 3 :: Only',
-        'Programming Language :: C++',
-        'Operating System :: POSIX :: Linux',
-        'Operating System :: MacOS',
-        'Operating System :: Microsoft :: Windows',
-        'Intended Audience :: Science/Research',
-        'Topic :: Scientific/Engineering :: Artificial Intelligence',
-    ],
-    extras_require       = {
-        'dev': ['pytest', 'numpy', 'pandas'],
-    },
+    ext_modules=[CMakeExtension('cityflow')],
+    cmdclass={'build_ext': CMakeBuild},
+    zip_safe=False,
 )
