@@ -57,7 +57,66 @@ def test_windows_uses_native_parallelism_when_max_jobs_is_unset(tmp_path):
     assert build_call[-1] == '--parallel'
 
 
-def test_windows_rejects_non_positive_max_jobs(tmp_path):
+@pytest.mark.parametrize(
+    ('machine', 'architecture'),
+    [
+        ('AMD64', 'x64'),
+        ('x86', 'Win32'),
+        ('aarch64', 'ARM64'),
+        ('armv7l', 'ARM'),
+    ],
+)
+def test_visual_studio_maps_machine_architecture(tmp_path, machine, architecture):
+    configure_call, build_call = _build_calls(
+        tmp_path,
+        system='Windows',
+        machine=machine,
+        environment={'CMAKE_GENERATOR': 'Visual Studio 17 2022'},
+    )
+
+    assert configure_call[configure_call.index('-A') + 1] == architecture
+    assert build_call[-1] == '--parallel'
+
+
+def test_visual_studio_respects_explicit_generator_platform(tmp_path):
+    configure_call, _ = _build_calls(
+        tmp_path,
+        system='Windows',
+        machine='AMD64',
+        environment={
+            'CMAKE_GENERATOR': 'Visual Studio 17 2022',
+            'CMAKE_GENERATOR_PLATFORM': 'ARM64',
+        },
+    )
+
+    assert '-A' not in configure_call
+
+
+def test_windows_unknown_machine_uses_generator_default_architecture(tmp_path):
+    configure_call, _ = _build_calls(
+        tmp_path,
+        system='Windows',
+        machine='unknown-cpu',
+        environment={'CMAKE_GENERATOR': 'Visual Studio 17 2022'},
+    )
+
+    assert '-A' not in configure_call
+
+
+def test_unix_passes_max_jobs_to_native_build_tool(tmp_path):
+    configure_call, build_call = _build_calls(
+        tmp_path,
+        system='Linux',
+        machine='x86_64',
+        environment={'MAX_JOBS': '5'},
+    )
+
+    assert '-DCMAKE_BUILD_TYPE=Release' in configure_call
+    assert build_call[-2:] == ['--', '-j5']
+
+
+@pytest.mark.parametrize('value', ['0', 'not-an-integer'])
+def test_windows_rejects_invalid_max_jobs(tmp_path, value):
     command_class = SETUP_NAMESPACE['CMakeBuild']
     extension_class = SETUP_NAMESPACE['CMakeExtension']
     distribution = Distribution({'name': 'CityFlow', 'version': '0.1'})
@@ -67,7 +126,7 @@ def test_windows_rejects_non_positive_max_jobs(tmp_path):
     command.build_lib = str(tmp_path)
     command.finalize_options()
 
-    with patch.dict(os.environ, {'MAX_JOBS': '0'}, clear=True), \
+    with patch.dict(os.environ, {'MAX_JOBS': value}, clear=True), \
             patch('platform.system', return_value='Windows'):
         with pytest.raises(RuntimeError, match='MAX_JOBS must be a positive integer'):
             command.build_extension(extension_class('cityflow', sourcedir=str(tmp_path)))
